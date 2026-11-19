@@ -25,6 +25,7 @@ voxel grid and one decode:
     compressed quantile plib      `quantile_plib`  QuantileTOFSampler  (trilinear LUT)
     PCA-reconstructed plib        `pca_plib`       TOFSampler          (trilinear LUT)
     SIREN-TV trained on quantile  `q3_ckpt_dir`    SirenTOFSampler     (network)
+    ... with t0-aligned quantiles `q3_t0align_ckpt_dir`  SirenTOFSampler  (network)
 """
 
 import os
@@ -41,9 +42,14 @@ _PATHS = {
                          "full_wvfm_plib_b05_quantile_prod_lite_fixed.h5",
         "sirentv_src": "/global/cfs/cdirs/m5238/users/junjiex/CIDER-ML/sirentv",
         "q3_ckpt_dir": "/pscratch/sd/j/junjiex/SIREN/logs/"
-                       "logs_train_sirentv_81_q3_official/version-00",
+                       "logs_train_sirentv_81_q3_official/version-07",
         "q3_cfg": "/pscratch/sd/j/junjiex/SIREN/logs/"
-                  "logs_train_sirentv_81_q3_official/version-00/train_cfg.yaml",
+                  "logs_train_sirentv_81_q3_official/version-07/train_cfg.yaml",
+        # the same q3 trained on t0-aligned quantiles (photonlib.align_quantiles_to_t0)
+        "q3_t0align_ckpt_dir": "/pscratch/sd/j/junjiex/SIREN/logs/"
+                               "logs_train_sirentv_81_q3_t0align/version-15",
+        "q3_t0align_cfg": "/pscratch/sd/j/junjiex/SIREN/logs/"
+                          "logs_train_sirentv_81_q3_t0align/version-15/train_cfg.yaml",
     },
     "s3df": {
         "pca_plib": "/sdf/data/neutrino/youngsam/"
@@ -52,9 +58,14 @@ _PATHS = {
                          "full_wvfm_plib_b05_quantile_prod_lite_fixed.h5",
         "sirentv_src": "/sdf/data/neutrino/junjie/SIREN/cider-ml/sirentv",
         "q3_ckpt_dir": "/sdf/data/neutrino/junjie/SIREN/cider-ml/logs/"
-                       "logs_train_sirentv_81_q3_official/version-00",
+                       "logs_train_sirentv_81_q3_official/version-07",
         "q3_cfg": "/sdf/data/neutrino/junjie/SIREN/cider-ml/logs/"
-                  "logs_train_sirentv_81_q3_official/version-00/train_cfg.yaml",
+                  "logs_train_sirentv_81_q3_official/version-07/train_cfg.yaml",
+        # the same q3 trained on t0-aligned quantiles (photonlib.align_quantiles_to_t0)
+        "q3_t0align_ckpt_dir": "/sdf/data/neutrino/junjie/SIREN/cider-ml/logs/"
+                               "logs_train_sirentv_81_q3_t0align/version-15",
+        "q3_t0align_cfg": "/sdf/data/neutrino/junjie/SIREN/cider-ml/logs/"
+                          "logs_train_sirentv_81_q3_t0align/version-15/train_cfg.yaml",
     },
 }
 

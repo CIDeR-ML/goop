@@ -27,6 +27,23 @@ __all__ = [
     "create_quantile_tof_sampler",
 ]
 
+EAGER_SLAB_BYTES = 1 << 30   # host memory per slab when an eager LUT is copied to the device
+
+
+def _load_to_device(dset, device, slab_bytes=EAGER_SLAB_BYTES):
+    """h5py dataset -> float32 tensor on ``device``, read in slabs along axis 0.
+
+    Same result as ``torch.from_numpy(dset[:]).float().to(device)``, but host memory peaks
+    at one slab instead of the whole array -- for the b05 PCA ``coeffs`` (24 GiB) that is
+    the difference between fitting in a 32 GB job and being OOM-killed.
+    """
+    row_bytes = max(1, int(np.prod(dset.shape[1:])) * dset.dtype.itemsize)
+    step = max(1, int(slab_bytes) // row_bytes)
+    out = torch.empty(dset.shape, dtype=torch.float32, device=device)
+    for i in range(0, dset.shape[0], step):
+        out[i:i + step] = torch.from_numpy(dset[i:i + step]).float()
+    return out
+
 
 def create_default_tof_sampler(**kwargs) -> TOFSamplerBase:
     """Create a TOFSampler with the standard photon library.
@@ -85,9 +102,9 @@ class TOFSampler(PCATOFSampler):
             self._n_voxels = basis["n_voxels"]
 
             if not lazy:
-                self.vis = torch.from_numpy(f["vis"][:]).float().to(self._device)
-                self.t0 = torch.from_numpy(f["t0"][:]).float().to(self._device)
-                self.coeffs = torch.from_numpy(f["coeffs"][:]).float().to(self._device)
+                self.vis = _load_to_device(f["vis"], self._device)
+                self.t0 = _load_to_device(f["t0"], self._device)
+                self.coeffs = _load_to_device(f["coeffs"], self._device)
             else:
                 self.vis = self.t0 = self.coeffs = None
 
@@ -252,8 +269,28 @@ class QuantileTOFSampler(QuantileReconMixin, TOFSampler):
         it is converted here using tick = t_max_ns / n_bins
       * the quantile axis is strided by ``combine_every_quantile``
 
-    Trilinear blending happens in the stored (log-quantile) domain, before the 10**x
-    decode.
+    Stored vs working domain: the quantile file holds ABSOLUTE arrival times (linear ns,
+    no ``mode`` attr -- sirentv's QuantilePLib default ``mode="quantile"``), while the PCA
+    plib holds t0-RELATIVE log10(q - t0 + C). ``_fetch`` converts every voxel to the PCA
+    form before anything else sees it, so trilinear blending happens in the same domain
+    for both LUT legs and the shared ``_raw_to_abs`` (10**x - C, then + t0) decodes both
+    identically. What is left between the two legs is PCA truncation only.
+
+    (voxel, PMT) pairs with no quantile function -- NaN in the file, which happens for
+    zero-visibility pairs -- or with ``vis < vis_threshold`` are replaced by
+    ``fill_quantiles``. The PCA plib zeroes the coefficients below its own
+    ``vis_threshold`` (100 for b05), i.e. reconstructs ``pca_mean`` there; pass
+    ``fill_quantiles=pca_mean, vis_threshold=100`` to reproduce that exactly. The
+    default fill is log10(C), i.e. all quantiles at t0.
+
+    ``cache_voxels`` (default 0 = off) keeps up to that many voxels in memory on ``device``
+    after their first read, already strided and in the working domain, so repeat requests
+    skip the file. Every lookup otherwise re-reads its trilinear corners from disk (~100 ms
+    for ~120 voxels), and a position scan re-requests nearly the same corners at every
+    point (a 1 mm fine scan of a 50-voxel track asks for ~30x more voxels than it touches).
+    Each voxel costs P x Q x 4 B -- 166 KB at 81 PMTs x 512 -- plus vis/t0. When full the
+    cache is cleared and refilled; ``clear_cache()`` drops it. Cached values are
+    bit-identical to uncached reads.
     """
 
     def __init__(
@@ -264,6 +301,10 @@ class QuantileTOFSampler(QuantileReconMixin, TOFSampler):
         interpolate=True,
         pmt_qe=None,
         combine_every_quantile=1,
+        log_quantile_C=1e-2,
+        vis_threshold=0,
+        fill_quantiles=None,
+        cache_voxels=0,
         verbose=True,
     ):
         dev = torch.device(device)
@@ -273,6 +314,10 @@ class QuantileTOFSampler(QuantileReconMixin, TOFSampler):
         self._cq = max(1, int(combine_every_quantile))
 
         basis = PCATOFSampler._read_h5_basis(filepath, combine_every_quantile=self._cq)
+        # the stored representation, read with sirentv's default -- NOT the working one
+        with h5py.File(filepath, "r") as f:
+            self._stored_mode = str(f.attrs.get("mode", "quantile"))
+            stored_C = float(f.attrs.get("log_quantile_C", log_quantile_C))
         if basis["has_pca"]:
             # Not an error -- a PCA plib also carries `quantiles` in some productions --
             # but the user probably wanted the PCA leg, so say which one they got.
@@ -288,9 +333,9 @@ class QuantileTOFSampler(QuantileReconMixin, TOFSampler):
             pmt_qe=float(pmt_qe) if pmt_qe is not None else 1.0,
             n_pmts=basis["n_pmts"],
             n_components=basis["n_components"],   # = Q after striding
-            log_quantile_C=basis["log_quantile_C"],
+            log_quantile_C=log_quantile_C,
             t_max_ns=basis["t_max_ns"],
-            mode=basis["mode"],
+            mode="log_quantile",    # working domain, see class docstring
             pca_mean=None,          # quantile-native: no basis to expand against
             pca_components=None,
             u_grid=basis["u_grid"],
@@ -300,6 +345,20 @@ class QuantileTOFSampler(QuantileReconMixin, TOFSampler):
         )
         self._n_voxels = basis["n_voxels"]
         self.vis = self.t0 = self.coeffs = None   # lazy: always fetched from the file
+        self._cache_max = max(0, int(cache_voxels))
+        self.clear_cache()
+        self._stored_C = stored_C
+        self._vis_threshold = float(vis_threshold)
+        Q = basis["n_components"]
+        if fill_quantiles is None:
+            fill = torch.full((Q,), float(np.log10(log_quantile_C)))
+        else:
+            fill = torch.as_tensor(np.asarray(fill_quantiles), dtype=torch.float32)
+            if fill.shape[-1] == Q * self._cq:     # full-resolution vector, e.g. pca_mean
+                fill = fill[::self._cq]
+            if fill.shape != (Q,):
+                raise ValueError(f"fill_quantiles has shape {tuple(fill.shape)}, expected ({Q},)")
+        self._fill = fill.float()
 
         self._file = h5py.File(filepath, "r", swmr=True, libver="latest")
         if "quantiles" not in self._file:
@@ -319,19 +378,33 @@ class QuantileTOFSampler(QuantileReconMixin, TOFSampler):
         if verbose:
             print(
                 f"[QuantileTOFSampler] Q={basis['n_components']} "
-                f"(combine_every_quantile={self._cq}), mode={basis['mode']}, "
+                f"(combine_every_quantile={self._cq}), stored mode={self._stored_mode} -> "
+                f"working log10(q - t0 + {self._log_quantile_C:g}), "
                 f"t0 from '{self._t0_dset}' in "
                 f"{'ns' if self._t0_in_ns else f'ticks x {self._tick_ns:.4g} ns'}"
             )
 
-    def _fetch(self, voxel_ids):
-        """voxel_ids: (N,) -> vis (N, P), t0_ns (N, P), quantiles (N, P, Q).
+    def _to_working(self, q, t0, vis):
+        """Stored quantiles (U, P, Q) -> PCA-form log10(clamp(q_abs - t0, 0) + C), with
+        missing / below-threshold pairs replaced by the fill vector."""
+        if self._stored_mode == "log_quantile":
+            q = torch.pow(10.0, q) - self._stored_C
+        q_rel = (q.clamp(min=0) - t0.unsqueeze(-1)).clamp(min=0)
+        raw = torch.log10(q_rel + self._log_quantile_C)
+        bad = ~torch.isfinite(raw).all(-1)
+        if self._vis_threshold > 0:
+            bad |= vis < self._vis_threshold
+        return torch.where(bad.unsqueeze(-1), self._fill, raw)
 
-        Mirrors the parent's lazy path (unique + fancy-index + invert) but reads the
-        quantile tensor, strides it, and converts t0 to ns.
-        """
-        ids_np = voxel_ids.cpu().numpy()
-        uniq, inv = np.unique(ids_np, return_inverse=True)
+    def clear_cache(self):
+        """Drop every cached voxel (see ``cache_voxels`` in the class docstring)."""
+        self._cache_slot = {}                    # voxel id -> row of the cache tensors
+        self._cache_v = self._cache_t = self._cache_q = None
+
+    def _read_voxels(self, uniq):
+        """Sorted unique voxel ids (U,) -> vis (U, P), t0_ns (U, P), quantiles (U, P, Q) on
+        the device: read from the file, strided, t0 converted to ns and the quantiles to
+        the working domain (see class docstring)."""
         v = torch.from_numpy(self._file["vis"][uniq]).float()                 # (U, P)
         t_raw = self._file[self._t0_dset][uniq]                               # (U, P)
         q = torch.from_numpy(
@@ -341,13 +414,53 @@ class QuantileTOFSampler(QuantileReconMixin, TOFSampler):
         t = torch.from_numpy(np.asarray(t_raw)).float()
         if not self._t0_in_ns:
             t = t.clamp(min=0) * self._tick_ns
+        q = self._to_working(q, t, v)
+        return v.to(self._device), t.to(self._device), q.to(self._device)
 
-        inv_t = torch.from_numpy(inv).long()
-        return (
-            v[inv_t].to(self._device),
-            t[inv_t].to(self._device),
-            q[inv_t].to(self._device),
-        )
+    def _cache_store(self, ids, v, t, q):
+        n0, n = len(self._cache_slot), len(ids)
+        cap = 0 if self._cache_q is None else self._cache_q.shape[0]
+        if n0 + n > cap:
+            # grow geometrically, so filling the cache copies it O(log n) times, never past the bound
+            cap = min(self._cache_max, max(n0 + n, 2 * cap, 256))
+
+            def grow(old, new):
+                out = torch.empty((cap, *new.shape[1:]), dtype=new.dtype, device=new.device)
+                if old is not None:
+                    out[:n0] = old[:n0]
+                return out
+
+            self._cache_v = grow(self._cache_v, v)
+            self._cache_t = grow(self._cache_t, t)
+            self._cache_q = grow(self._cache_q, q)
+        self._cache_v[n0:n0 + n] = v
+        self._cache_t[n0:n0 + n] = t
+        self._cache_q[n0:n0 + n] = q
+        for i, u in enumerate(ids.tolist()):
+            self._cache_slot[u] = n0 + i
+
+    def _fetch(self, voxel_ids):
+        """voxel_ids: (N,) -> vis (N, P), t0_ns (N, P), quantiles (N, P, Q).
+
+        Mirrors the parent's lazy path (unique + fancy-index + invert); the read itself is
+        ``_read_voxels``. With ``cache_voxels > 0``, voxels already read come from memory.
+        """
+        ids_np = voxel_ids.cpu().numpy()
+        uniq, inv = np.unique(ids_np, return_inverse=True)
+        inv_t = torch.from_numpy(inv).long().to(self._device)
+        if self._cache_max == 0 or len(uniq) > self._cache_max:
+            v, t, q = self._read_voxels(uniq)
+            return v[inv_t], t[inv_t], q[inv_t]
+
+        missing = np.array([u for u in uniq.tolist() if u not in self._cache_slot], dtype=uniq.dtype)
+        if len(missing):
+            if len(self._cache_slot) + len(missing) > self._cache_max:
+                self.clear_cache()               # full: start over, simpler than LRU; a scan refills it once
+                missing = uniq
+            self._cache_store(missing, *self._read_voxels(missing))
+        rows = torch.tensor([self._cache_slot[u] for u in uniq.tolist()], dtype=torch.long,
+                            device=self._device)[inv_t]
+        return self._cache_v[rows], self._cache_t[rows], self._cache_q[rows]
 
 
 def create_quantile_tof_sampler(**kwargs) -> QuantileTOFSampler:
@@ -380,7 +493,7 @@ def _q3_stride_or_1():
     import yaml
     from ..sites import paths as _site_paths
 
-    cfg_path = _site_paths().get("train_cfg")
+    cfg_path = _site_paths().get("q3_cfg")
     if not cfg_path:
         return 1
     try:

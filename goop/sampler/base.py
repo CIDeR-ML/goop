@@ -457,9 +457,13 @@ class PCATOFSampler(TOFSamplerBase):
 
             # sample arrival time uniformly within the assigned quantile bin
             t_hi = q_abs[pair_idx, q_assign]                           # (T,)
+            # The first bin spans u in [0, u_0], so its lower edge is the onset t0, not 0 ns.
+            # min() keeps t_lo <= t_hi: the LUT legs' q_abs is t0 + a non-negative offset, but
+            # the SIREN's t0 is a separate network output and can sit above its q_abs[:, 0].
+            t_onset = torch.minimum(active_t0, q_abs[:, 0])[pair_idx]  # (T,)
             t_lo = torch.where(q_assign > 0,
                                q_abs[pair_idx, (q_assign - 1).clamp(0)],
-                               torch.zeros(T, device=self._device))    # (T,)
+                               t_onset)                                 # (T,)
             u_t = torch.rand(T, device=self._device)
             t_samp = t_lo + u_t * (t_hi - t_lo)                       # (T,)
 

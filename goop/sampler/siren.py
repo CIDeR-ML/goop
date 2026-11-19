@@ -137,8 +137,12 @@ class SirenTOFSampler(QuantileReconMixin, PCATOFSampler):
         from ..sites import paths as _site_paths
         sp = _site_paths(site)
         plib_path = plib_path or sp["quantile_plib"]
-        cfg_path = cfg_path or sp["q3_cfg"]
         ckpt_path = _latest_ckpt(ckpt_path or sp["q3_ckpt_dir"])
+        if cfg_path is None:
+            # the train_cfg.yaml written beside a checkpoint describes exactly that model (its
+            # quantile grid and target convention); the site default only if there is none
+            beside = os.path.join(os.path.dirname(ckpt_path), "train_cfg.yaml")
+            cfg_path = beside if os.path.exists(beside) else sp["q3_cfg"]
         if sirentv_src is None:
             sirentv_src = sp["sirentv_src"]
         if not plib_path or not cfg_path:
@@ -157,6 +161,15 @@ class SirenTOFSampler(QuantileReconMixin, PCATOFSampler):
             combine_every_quantile = int(plib_cfg.get("combine_every_quantile", 1))
         self._cq = max(1, int(combine_every_quantile))
 
+        # The quantile target convention, also from the training config (sirentv's
+        # QuantilePLibDataset._xform_quantiles):
+        #   align_quantiles_to_t0 False: log10(q_abs + C)                -> decode without t0
+        #   align_quantiles_to_t0 True : log10(max(q_abs - t0, 0) + C)   -> decode adds the predicted t0
+        # with t0 = analytical_t0, and C the config's log_quantile_C when set -- it overrides the
+        # file's attr, as in sirentv's QuantilePLib.
+        self._align_t0 = bool(plib_cfg.get("align_quantiles_to_t0", False))
+        cfg_C = plib_cfg.get("log_quantile_C")
+
         # 1. voxel metadata, PMT positions, strided u_grid
         basis = PCATOFSampler._read_h5_basis(plib_path, combine_every_quantile=self._cq)
         if basis["mode"] != "log_quantile":
@@ -172,7 +185,7 @@ class SirenTOFSampler(QuantileReconMixin, PCATOFSampler):
             pmt_qe=pmt_qe,
             n_pmts=basis["n_pmts"],
             n_components=basis["n_components"],
-            log_quantile_C=basis["log_quantile_C"],
+            log_quantile_C=float(cfg_C) if cfg_C is not None else basis["log_quantile_C"],
             t_max_ns=basis["t_max_ns"],
             mode=basis["mode"],
             pca_mean=None,
@@ -287,11 +300,30 @@ class SirenTOFSampler(QuantileReconMixin, PCATOFSampler):
         hi = self._max_xyz.to(dtype=pos.dtype, device=pos.device)
         return 2.0 * (pos - lo) / (hi - lo) - 1.0
 
+    def _raw_to_abs(self, raw, t0):
+        """Decode the network's quantiles to absolute arrival times. (M, Q_eff) -> (M, Q_eff).
+
+        Two conventions, chosen by the training config's ``align_quantiles_to_t0``:
+
+        * False (the official q3): the quantile branch regresses ABSOLUTE log10(q + C), with no
+          t0 subtraction, and sirentv's inference never adds t0 back. Decode is
+          max(10**raw - C, 0), and `t0` is ignored -- the shared PCATOFSampler decode adds t0,
+          which would double-count it (~10 ns).
+        * True (t0-aligned): the target is log10(max(q - analytical_t0, 0) + C), the delay after
+          the onset, and sirentv adds the network's own predicted t0 back
+          (QuantilePLib.to_linear_time / reconstruct_aligned_cdf with t0). Decode is
+          max(10**raw - C, 0) + t0, where `t0` is the t0 branch's prediction from `_lookup`.
+        """
+        q = (torch.pow(10.0, raw) - self._log_quantile_C).clamp(min=0)
+        return q + t0.unsqueeze(-1) if self._align_t0 else q
+
     def _lookup(self, pos: torch.Tensor):
         """pos: (N, 3) on the x<=0 half-detector -> (vis, t0, quantiles).
 
         Shapes returned: vis (N, P), t0 (N, P), quantiles (N, P, Q) in the raw
-        log-quantile domain; QuantileReconMixin decodes them.
+        log-quantile domain -- absolute or t0-aligned, as the training config says, see
+        `_raw_to_abs`;
+        QuantileReconMixin decodes them.
         """
         pos = pos.to(dtype=torch.float32, device=self._device)
         N, P = pos.shape[0], self._n_pmts
@@ -348,6 +380,7 @@ def create_siren_tof_sampler(**kwargs) -> SirenTOFSampler:
     print(
         f"[goop] SirenTOFSampler: {os.path.basename(sampler._ckpt_path)}, "
         f"Q={sampler.u_grid.shape[0]}, n_pmts={sampler._n_pmts}, "
-        f"n_photon={sampler._n_photon:.3g}"
+        f"n_photon={sampler._n_photon:.3g}, t0-aligned quantiles={sampler._align_t0}, "
+        f"log_quantile_C={sampler._log_quantile_C:g}"
     )
     return sampler
