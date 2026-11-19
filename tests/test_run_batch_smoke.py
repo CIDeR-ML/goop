@@ -122,12 +122,36 @@ def test_run_config_yaml_defaults(tmp_path):
     assert args.voxel_dx == 10.0
 
 
+def test_sampler_chroma_replaces_yaml_lut(tmp_path):
+    """``--sampler chroma`` drops the YAML's photon-library keys and takes the seeded chroma defaults."""
+    spec = importlib.util.spec_from_file_location("run_batch_smoke_mod", str(RUN_BATCH))
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    run_config = tmp_path / "run.yml"
+    run_config.write_text("sampler:\n  type: lut\n  plib_path: /tmp/plib.h5\n  lazy: true\n", encoding="utf-8")
+
+    args = module.parse_args(["--run-config", str(run_config), "--sampler", "chroma", "--pmt-qe", "0.2"])
+    assert args.resolved_config["sampler"] == {
+        "type": "chroma",
+        "detector_config": "detector_config_reflect_reflect3wires",
+        "wavelength": 450.0,
+        "pmt_qe": 0.2,
+        "seed": 0,
+        "photons_per_batch": 50_000_000,
+        "max_steps": 1000,
+        "device": "cuda:0",
+    }
+
+
 @pytest.mark.skipif(
     shutil.which("python") is None,
     reason="No python available for subprocess smoke",
 )
-def test_main_subprocess_one_event(out_h5_path, tmp_path):
-    """End-to-end production smoke: 1 event, LUT, --voxel-dx 10, interaction labels.
+@pytest.mark.parametrize("sampler, min_free_mb", [("lut", 28_000), ("chroma", 9_000)])
+def test_main_subprocess_one_event(out_h5_path, tmp_path, sampler, min_free_mb):
+    """End-to-end production smoke: 1 event per sampler, --voxel-dx 10, interaction labels.
 
     This is the only test that catches print-format-string bugs (``t_vox``,
     ``n_after``) and other run-time issues introduced by merges. Skipped
@@ -138,8 +162,8 @@ def test_main_subprocess_one_event(out_h5_path, tmp_path):
         pytest.skip("smoke test needs a GPU")
     free_mb = (torch.cuda.mem_get_info()[0] // (1024 * 1024)
                if hasattr(torch.cuda, "mem_get_info") else 0)
-    if free_mb < 28_000:
-        pytest.skip(f"need ~28 GB free GPU for LUT-eager; have {free_mb} MB")
+    if free_mb < min_free_mb:
+        pytest.skip(f"need ~{min_free_mb // 1000} GB free GPU for {sampler}; have {free_mb} MB")
 
     out = tmp_path / "out"
     out.mkdir()
@@ -154,9 +178,14 @@ def test_main_subprocess_one_event(out_h5_path, tmp_path):
         "--events-per-file", "1",
         "--workers", "0",
         "--label-key", "interaction",
-        "--sampler", "lut",
+        "--sampler", sampler,
         "--voxel-dx", "10",
     ]
+    if sampler == "chroma":
+        # smaller TriChroma batches than the default 50M, so the event fits on 11 GB GPUs
+        run_config = tmp_path / "run.yml"
+        run_config.write_text("sampler:\n  type: chroma\n  photons_per_batch: 5000000\n", encoding="utf-8")
+        cmd += ["--run-config", str(run_config)]
     env = dict(os.environ)
     env.setdefault("CUDA_VISIBLE_DEVICES", "0")
     env.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
@@ -172,6 +201,42 @@ def test_main_subprocess_one_event(out_h5_path, tmp_path):
     opticals = list((out / "sensor_optical").glob("*.h5"))
     assert len(opticals) == 1, f"expected one optical file, got {opticals}"
     assert opticals[0].stat().st_size > 0
+    import h5py
+    with h5py.File(opticals[0], "r") as f:
+        assert f["config"].attrs["sampler_type"] == sampler
     # Print sanity: the per-event timing row must include the t_vox column.
     assert "t_vox" in res.stdout
     assert "Average:" in res.stdout
+
+
+def test_load_step_event(tmp_path):
+    """A jaxtpc step file decodes to global mm, ceil'd photons, ns times and volume labels."""
+    import h5py
+    import numpy as np
+
+    spec = importlib.util.spec_from_file_location("run_batch_smoke_mod", str(RUN_BATCH))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    path = tmp_path / "step.h5"
+    with h5py.File(path, "w") as f:
+        evt = f.create_group("entry_000000")
+        evt.attrs["n_volumes"] = 2
+        empty = evt.create_group("volume_0")
+        empty.attrs["n_actual"] = 0
+        vg = evt.create_group("volume_1")
+        vg.attrs.update(n_actual=2, pos_step_mm=0.3,
+                        pos_origin_x=10.0, pos_origin_y=-20.0, pos_origin_z=5.0)
+        vg["positions"] = np.array([[0, 0, 0], [10, 20, 30]], dtype=np.uint16)
+        vg["photons"] = np.array([1.2, 3.0], dtype=np.float32)
+        vg["t0_us"] = np.array([0.5, 2.0], dtype=np.float16)
+        vg["de"] = np.array([0.1, 0.2], dtype=np.float16)
+
+    assert module.is_step_file(str(path))
+    assert module.get_num_events(str(path)) == 1
+    pos, nph, tns, lbl, pdg, de, n = module.load_step_event(str(path), 0)
+    np.testing.assert_allclose(pos, [[10, -20, 5], [13, -14, 14]], atol=1e-5)
+    np.testing.assert_array_equal(nph, [2, 3])
+    np.testing.assert_allclose(tns, [500.0, 2000.0])
+    np.testing.assert_array_equal(lbl, [1, 1])
+    assert pdg is None and n == 2 and de.shape == (2,)

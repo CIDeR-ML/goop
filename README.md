@@ -156,6 +156,16 @@ siren = create_siren_tof_sampler(device="cuda:0")
 config = OpticalSimConfig(tof_sampler=siren, ...)
 ```
 
+`ChromaTOFSampler` takes a different route: it simulates each step's photons in chroma-lar's detector with Chroma's Triton backend (TriChroma), so it uses the exact detector physics and no photon library. It needs [chroma-lar](https://github.com/youngsm/chroma-lar), which `environment.yml` installs together with the TriChroma it pins, and a CUDA GPU. It is not differentiable. On an A100 the edepsim test event takes 0.30 s to sample and 1.0 s through the full pipeline (0.79 s with the LUT).
+
+```python
+from goop import create_chroma_tof_sampler
+
+chroma = create_chroma_tof_sampler(seed=0)  # chroma-lar wire TPC, 450 nm, PMT efficiency 0.12
+```
+
+In production runs, select it with `--sampler chroma` or `sampler: {type: chroma}` (see `production/README.md`).
+
 ### Input voxelization
 
 The diff-sim cost scales linearly with the number of input segments N. `voxelize` bins nearby segments into cubic voxels, summing photon counts and photon-weighting positions/times. Total photon yield is exactly preserved.

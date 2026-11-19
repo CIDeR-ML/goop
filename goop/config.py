@@ -22,6 +22,7 @@ from .noise import DarkNoise
 from .sampler import (
     DEFAULT_N_SIMULATED,
     DEFAULT_PLIB_PATH,
+    create_chroma_tof_sampler,
     create_default_tof_sampler,
     create_quantile_tof_sampler,
     create_siren_tof_sampler,
@@ -45,6 +46,7 @@ SAMPLER_REGISTRY = {
     "lut": create_default_tof_sampler,              # PCA-compressed LUT
     "quantile_lut": create_quantile_tof_sampler,    # quantile-native LUT
     "siren": create_siren_tof_sampler,              # quantile-trained SIREN (q3)
+    "chroma": create_chroma_tof_sampler,
 }
 
 DEFAULT_DELAY_CHAIN = [
@@ -68,6 +70,7 @@ DEFAULT_RUN_CONFIG = {
         "label_dist": "All",
         "seed": 42,
         "align": False,
+        "deterministic": False,
     },
     "detector": {
         "config": "jaxtpc/config/cubic_wireplane_config.yaml",
@@ -135,12 +138,23 @@ DEFAULT_SAMPLER_CONFIGS = {
         # leg sits on the same u-grid as the q3 SIREN
         "combine_every_quantile": 2,
     },
+    # Fixed seed: ChromaTOFSampler's own default (None) picks a random one per run.
+    "chroma": {
+        "type": "chroma",
+        "detector_config": "detector_config_reflect_reflect3wires",
+        "wavelength": 450.0,
+        "pmt_qe": 0.12,
+        "seed": 0,
+        "photons_per_batch": 50_000_000,
+        "max_steps": 1000,
+        "device": "cuda:0",
+    },
 }
 
 SECTION_KEYS = set(DEFAULT_RUN_CONFIG)
 
 SECTION_ALLOWED_KEYS = {
-    "run": {"data", "start_event", "events", "events_per_file", "label_key", "label_dist", "seed", "align"},
+    "run": {"data", "start_event", "events", "events_per_file", "label_key", "label_dist", "seed", "align", "deterministic"},
     "detector": {"config", "total_pad", "response_chunk_size"},
     "output": {"dataset", "outdir", "file_index_offset", "overwrite", "skip_existing", "workers"},
     "digitization": {"enabled", "n_bits", "pedestal", "max_pe_per_pmt"},
@@ -167,6 +181,7 @@ LEGACY_KEY_MAP = {
     "label_dist": ("run", "label_dist"),
     "seed": ("run", "seed"),
     "align": ("run", "align"),
+    "deterministic": ("run", "deterministic"),
     "config": ("detector", "config"),
     "detector_config": ("detector", "config"),
     "geometry_config": ("detector", "config"),
@@ -545,6 +560,7 @@ def flatten_config_for_argparse(config: Mapping[str, Any]) -> dict[str, Any]:
         "workers": output["workers"],
         "seed": run["seed"],
         "align": run["align"],
+        "deterministic": run["deterministic"],
     }
 
 
