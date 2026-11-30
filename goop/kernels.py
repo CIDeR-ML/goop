@@ -127,25 +127,51 @@ class SERKernel(ConvolutionKernelBase):
 
 # PDF kernels for the differentiable pipeline
 #
-# Each kernel is a discretized probability density: kernel[n] is the analytic
-# integral of the underlying PDF over the bin [n*dt, (n+1)*dt). The kernel
-# therefore sums to 1 (up to truncation at duration_ns), so convolving a photon
-# count histogram with it preserves total photon count while smearing each
-# photon's arrival time according to the PDF, equivalent in expectation to
-# adding an independent random delay per photon as in goop/delays.py.
+# Each kernel is a discretized delay PDF: kernel[n] is the probability that a
+# photon's delay moves it forward by exactly n bins. The photon histogram puts a
+# photon arriving at time t in bin floor(t/dt), i.e. t anywhere in its bin, so
+# that probability is P(floor((t + d)/dt) - floor(t/dt) = n) for t uniform in
+# the bin, which is the PDF integrated against the triangle (tent) of half-width
+# dt centred on n*dt:
+#
+#     kernel[n] = ∫ p(d) Λ(d/dt − n) dd = (G((n+1)dt) − 2 G(n dt) + G((n−1)dt)) / dt,
+#
+# G the second integral of the PDF (G'' = p, G = 0 for t ≤ 0). The kernel sums
+# to 1 (up to truncation at duration_ns), its mean offset is E[d] exactly, and
+# convolving the histogram with it gives the same expected per-bin counts as
+# adding an independent delay per photon before binning (goop/delays.py).
+# Integrating the PDF over [n dt, (n+1) dt) instead -- a box -- makes every
+# kernel half a bin early on average, and a chain of them proportionally more.
 
 
-def _exp_pdf_bin(tau: float, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-    """∫_a^b (1/τ) exp(-t/τ) dt = exp(-a/τ) − exp(-b/τ).  Valid for a, b ≥ 0."""
-    return torch.exp(-a / tau) - torch.exp(-b / tau)
+def _tent_bins(G, n_ticks: int, dt: float, device) -> torch.Tensor:
+    """(G(t+dt) − 2G(t) + G(t−dt)) / dt at t = n·dt, n = 0..n_ticks−1, for G the PDF's
+    second integral. float64 inside: G grows like t, the kernel values are its second differences."""
+    t = torch.arange(n_ticks, device=device, dtype=torch.float64) * dt
+    # clamp: float64 round-off in the second difference leaves ~1e-11 negatives where the PDF is ~0
+    return ((G(t + dt) - 2.0 * G(t) + G(t - dt)) / dt).clamp(min=0.0).float()
 
 
-def _gauss_pdf_bin(
-    mu: float, sigma: float, a: torch.Tensor, b: torch.Tensor
-) -> torch.Tensor:
-    """∫_a^b N(t; μ, σ) dt = ½(erf((b−μ)/(σ√2)) − erf((a−μ)/(σ√2)))."""
-    s = sigma * math.sqrt(2.0)
-    return 0.5 * (torch.erf((b - mu) / s) - torch.erf((a - mu) / s))
+def _exp_G(tau: float):
+    """Second integral of the exponential PDF (1/τ) e^{−t/τ}, t ≥ 0: t − τ(1 − e^{−t/τ})."""
+    def G(t):
+        t = t.clamp(min=0.0)
+        return t - tau * (1.0 - torch.exp(-t / tau))
+    return G
+
+
+def _gauss_G(mu: float, sigma: float):
+    """Second integral of the Gaussian PDF N(μ, σ) restricted to t ≥ 0 (the kernel axis is
+    causal, so mass at t < 0 is dropped, not folded): with Φ_0 = Φ(−μ/σ) and
+    H(t) = (t−μ)Φ((t−μ)/σ) + σφ((t−μ)/σ), G(t) = H(t) − H(0) − Φ_0·t for t ≥ 0."""
+    def H(t):
+        z = (t - mu) / sigma
+        return (t - mu) * 0.5 * (1.0 + torch.erf(z / math.sqrt(2.0))) + sigma * torch.exp(-0.5 * z * z) / math.sqrt(2.0 * math.pi)
+    phi0 = 0.5 * (1.0 + math.erf(-mu / (sigma * math.sqrt(2.0))))
+    def G(t):
+        t = t.clamp(min=0.0)
+        return H(t) - H(torch.zeros_like(t)) - phi0 * t
+    return G
 
 
 @dataclass
@@ -171,16 +197,9 @@ class ScintillationKernel(ConvolutionKernelBase):
     def __call__(self) -> torch.Tensor:
         if self._kernel_cache is None:
             dt = self.tick_ns
-            n_ticks = max(1, int(self.duration_ns / dt))
-            n = torch.arange(n_ticks, device=self.device, dtype=torch.float32)
-            a = n * dt
-            b = (n + 1) * dt
-            singlet = _exp_pdf_bin(self.tau_singlet_ns, a, b)
-            triplet = _exp_pdf_bin(self.tau_triplet_ns, a, b)
-            self._kernel_cache = (
-                self.singlet_fraction * singlet
-                + (1.0 - self.singlet_fraction) * triplet
-            )
+            gs, gt, p = _exp_G(self.tau_singlet_ns), _exp_G(self.tau_triplet_ns), self.singlet_fraction
+            self._kernel_cache = _tent_bins(lambda t: p * gs(t) + (1.0 - p) * gt(t),
+                                            max(1, int(self.duration_ns / dt)), dt, self.device)
         return self._kernel_cache
 
 
@@ -199,11 +218,7 @@ class TPBExponentialKernel(ConvolutionKernelBase):
     def __call__(self) -> torch.Tensor:
         if self._kernel_cache is None:
             dt = self.tick_ns
-            n_ticks = max(1, int(self.duration_ns / dt))
-            n = torch.arange(n_ticks, device=self.device, dtype=torch.float32)
-            a = n * dt
-            b = (n + 1) * dt
-            self._kernel_cache = _exp_pdf_bin(self.tau_ns, a, b)
+            self._kernel_cache = _tent_bins(_exp_G(self.tau_ns), max(1, int(self.duration_ns / dt)), dt, self.device)
         return self._kernel_cache
 
 
@@ -232,16 +247,10 @@ class TPBTriexponentialKernel(ConvolutionKernelBase):
     def __call__(self) -> torch.Tensor:
         if self._kernel_cache is None:
             dt = self.tick_ns
-            n_ticks = max(1, int(self.duration_ns / dt))
-            n = torch.arange(n_ticks, device=self.device, dtype=torch.float32)
-            a = n * dt
-            b = (n + 1) * dt
-            self._kernel_cache = (
-                self.a_1 * _exp_pdf_bin(self.tau_1_ns, a, b)
-                + self.a_2 * _exp_pdf_bin(self.tau_2_ns, a, b)
-                + self.a_3 * _exp_pdf_bin(self.tau_3_ns, a, b)
-                + self.a_4 * _exp_pdf_bin(self.tau_4_ns, a, b)
-            )
+            comps = [(self.a_1, _exp_G(self.tau_1_ns)), (self.a_2, _exp_G(self.tau_2_ns)),
+                     (self.a_3, _exp_G(self.tau_3_ns)), (self.a_4, _exp_G(self.tau_4_ns))]
+            self._kernel_cache = _tent_bins(lambda t: sum(a * g(t) for a, g in comps),
+                                            max(1, int(self.duration_ns / dt)), dt, self.device)
         return self._kernel_cache
 
 
@@ -279,11 +288,8 @@ class TTSKernel(ConvolutionKernelBase):
             duration = self.duration_ns
             if duration is None:
                 duration = self.transit_time_ns + 8.0 * sigma
-            n_ticks = max(1, int(duration / dt))
-            n = torch.arange(n_ticks, device=self.device, dtype=torch.float32)
-            a = n * dt
-            b = (n + 1) * dt
-            self._kernel_cache = _gauss_pdf_bin(self.transit_time_ns, sigma, a, b)
+            self._kernel_cache = _tent_bins(_gauss_G(self.transit_time_ns, sigma),
+                                            max(1, int(duration / dt)), dt, self.device)
         return self._kernel_cache
 
 
