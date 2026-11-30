@@ -203,7 +203,7 @@ class TestSamplerEquivalence:
     def test_tts(self):
         torch.manual_seed(3)
         ker = TTSKernel(fwhm_ns=2.4, transit_time_ns=55.0, device=DEVICE)
-        sampler = TTSDelay(fwhm_ns=2.4, _transit_time_ns=55.0, apply_transit_time=False)
+        sampler = TTSDelay(fwhm_ns=2.4, _transit_time_ns=55.0, apply_transit_time=True)
         samples = sampler(self.N, DEVICE)
         self._compare(ker(), samples, ker.tick_ns, l1_tol=0.05)
 

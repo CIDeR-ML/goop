@@ -264,8 +264,8 @@ class TTSKernel(ConvolutionKernelBase):
 
     The kernel time axis is non-negative, so set ``transit_time_ns`` >= 4σ to
     avoid clipping the Gaussian's left tail (default 55 ns >> 4 × 1 ns is fine).
-    Setting ``transit_time_ns=0`` clips half the mass (matches the historical
-    ``TTSDelay(apply_transit_time=True)`` behavior, but means kernel sum ~= 0.5).
+    Setting ``transit_time_ns=0`` clips half the mass (matches
+    ``TTSDelay(apply_transit_time=False)``, but means kernel sum ~= 0.5).
     """
 
     fwhm_ns: float = 2.4
