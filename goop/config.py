@@ -134,9 +134,9 @@ DEFAULT_SAMPLER_CONFIGS = {
         "device": "cuda:0",
         "interpolate": True,
         "pmt_qe": 0.12,
-        # must equal the q3 training config's photonlib.combine_every_quantile so this
-        # leg sits on the same u-grid as the q3 SIREN
-        "combine_every_quantile": 2,
+        # must equal the SIREN's photonlib.combine_every_quantile so this leg sits on the
+        # same u-grid: 1 for the default t0-aligned q3 (the official q3 needs 2)
+        "combine_every_quantile": 1,
     },
     # Fixed seed: ChromaTOFSampler's own default (None) picks a random one per run.
     "chroma": {

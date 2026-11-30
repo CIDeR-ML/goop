@@ -472,8 +472,8 @@ def create_quantile_tof_sampler(siren=None, **kwargs) -> QuantileTOFSampler:
     """Factory for the quantile-LUT leg. `plib_path` defaults to the site's quantile
     library. The quantile stride must match the SIREN this leg is compared with: pass that
     sampler as `siren=` (its stride is used), or `combine_every_quantile` explicitly. With
-    neither, the site's official q3 training config decides (2 for b05), which is WRONG
-    for the t0-aligned q3 (stride 1)."""
+    neither, the site's default (t0-aligned) q3 training config decides (1 for b05); the
+    official q3 needs 2."""
     plib_path = kwargs.pop("plib_path", kwargs.pop("filepath", None))
     if not plib_path:
         plib_path = sites.paths()["quantile_plib"]
@@ -500,10 +500,10 @@ def create_quantile_tof_sampler(siren=None, **kwargs) -> QuantileTOFSampler:
 
 
 def _q3_stride_or_1():
-    """photonlib.combine_every_quantile from the site's train_cfg.yaml, else 1."""
+    """photonlib.combine_every_quantile from the site's default q3 train_cfg.yaml, else 1."""
     import yaml
 
-    cfg_path = sites.get("q3_cfg")
+    cfg_path = sites.get("q3_t0align_cfg")
     if not cfg_path:
         return 1
     try:

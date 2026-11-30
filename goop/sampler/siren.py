@@ -47,8 +47,10 @@ __all__ = [
 # Resolved at import for `from goop.sampler import DEFAULT_*`. The sampler itself
 # re-resolves any path left as None at call time, so goop.sites.set_site() works
 # after import.
-DEFAULT_CKPT_PATH = sites.get("q3_ckpt_dir")
-DEFAULT_CFG_PATH = sites.get("q3_cfg")
+# default model: the q3 trained on t0-aligned quantiles (stride 1); pass ckpt_path=
+# sites.paths()["q3_ckpt_dir"] for the official q3
+DEFAULT_CKPT_PATH = sites.get("q3_t0align_ckpt_dir")
+DEFAULT_CFG_PATH = sites.get("q3_t0align_cfg")
 DEFAULT_SIRENTV_SRC = sites.get("sirentv_src")
 
 _CKPT_PREFIXES = (
@@ -128,12 +130,12 @@ class SirenTOFSampler(QuantileReconMixin, PCATOFSampler):
         # 0. paths
         sp = sites.paths(site)
         plib_path = plib_path or sp["quantile_plib"]
-        ckpt_path = _latest_ckpt(ckpt_path or sp["q3_ckpt_dir"])
+        ckpt_path = _latest_ckpt(ckpt_path or sp["q3_t0align_ckpt_dir"])
         if cfg_path is None:
             # the train_cfg.yaml written beside a checkpoint describes exactly that model (its
             # quantile grid and target convention); the site default only if there is none
             beside = os.path.join(os.path.dirname(ckpt_path), "train_cfg.yaml")
-            cfg_path = beside if os.path.exists(beside) else sp["q3_cfg"]
+            cfg_path = beside if os.path.exists(beside) else sp["q3_t0align_cfg"]
         if sirentv_src is None:
             sirentv_src = sp["sirentv_src"]
         if not plib_path or not cfg_path:

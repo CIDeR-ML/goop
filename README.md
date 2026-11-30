@@ -77,12 +77,12 @@ sw.adc.pow(2).sum().backward()
 |---|---|---|
 | `create_default_tof_sampler` | PCA-compressed photon library, trilinear lookup | `lut` (default) |
 | `create_quantile_tof_sampler` | quantile photon library, read lazily from disk | `quantile_lut` |
-| `create_siren_tof_sampler` | pre-trained quantile SIREN (sirentv q3) | `siren` |
+| `create_siren_tof_sampler` | pre-trained quantile SIREN (sirentv q3, t0-aligned by default) | `siren` |
 | `create_chroma_tof_sampler` | no library: TriChroma propagates every photon | `chroma` |
 
 Default file paths for NERSC and s3df live in `goop/sites.py` (site auto-detected, or
 `GOOP_SITE=nersc|s3df`). Override any entry with an environment variable `GOOP_<KEY>`
-(e.g. `GOOP_Q3_CKPT_DIR=/my/run`) or the factory's keyword argument. When comparing the quantile
+(e.g. `GOOP_Q3_T0ALIGN_CKPT_DIR=/my/run`) or the factory's keyword argument. When comparing the quantile
 LUT with a SIREN, pass `create_quantile_tof_sampler(siren=siren)` so both use the same quantile grid.
 
 Full walkthrough: [`notebooks/minimal_example.ipynb`](notebooks/minimal_example.ipynb).

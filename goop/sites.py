@@ -19,7 +19,7 @@ Every entry can be overridden per call, so a one-off checkpoint needs no edit he
 
     create_siren_tof_sampler(ckpt_path="/my/other.ckpt")
 
-or per process with ``GOOP_<KEY>`` (e.g. ``GOOP_Q3_CKPT_DIR=/my/run``), which wins over the
+or per process with ``GOOP_<KEY>`` (e.g. ``GOOP_Q3_T0ALIGN_CKPT_DIR=/my/run``), which wins over the
 table. Only `quantile_plib` (s3df) and `pca_plib` sit in shared areas; the SIREN entries are
 the author's own scratch / data directories (group-readable on s3df, not on NERSC
 pscratch), so other users point the GOOP_* variables at their own copies.
@@ -29,8 +29,8 @@ voxel grid and one decode:
 
     compressed quantile plib      `quantile_plib`  QuantileTOFSampler  (trilinear LUT)
     PCA-reconstructed plib        `pca_plib`       TOFSampler          (trilinear LUT)
-    SIREN-TV trained on quantile  `q3_ckpt_dir`    SirenTOFSampler     (network)
-    ... with t0-aligned quantiles `q3_t0align_ckpt_dir`  SirenTOFSampler  (network)
+    SIREN-TV trained on quantile  `q3_ckpt_dir`    SirenTOFSampler     (network, official q3)
+    ... with t0-aligned quantiles `q3_t0align_ckpt_dir`  SirenTOFSampler  (network, DEFAULT)
 """
 
 import os
