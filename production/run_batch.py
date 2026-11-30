@@ -330,9 +330,10 @@ def build_parser(defaults=None):
                         default=defaults['response_chunk_size'],
                         help='jaxtpc response chunk size (default: 50000)')
     # Sampler
-    parser.add_argument('--sampler', choices=['lut', 'siren', 'chroma'],
+    parser.add_argument('--sampler', choices=['lut', 'quantile_lut', 'siren', 'chroma'],
                         default=defaults['sampler'],
-                        help='TOF sampler backend: lut (voxel LUT, eager), '
+                        help='TOF sampler backend: lut (PCA voxel LUT, eager), '
+                             'quantile_lut (quantile-native voxel LUT, read lazily from the file), '
                              'siren (SIREN neural network) or chroma (every '
                              'photon propagated by TriChroma); default: lut')
     parser.add_argument('--pca-lut-path', '--plib-path',
