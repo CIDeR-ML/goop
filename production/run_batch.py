@@ -338,8 +338,9 @@ def build_parser(defaults=None):
                              'photon propagated by TriChroma); default: lut')
     parser.add_argument('--pca-lut-path', '--plib-path',
                         default=defaults['pca_lut_path'],
-                        help='PCA photon-library HDF5 path used by the LUT '
-                             'sampler, and as the PCA basis for the SIREN sampler')
+                        help='photon-library HDF5 for the selected sampler: the PCA '
+                             'library for lut, the quantile library for quantile_lut '
+                             'and siren (leave unset for those: goop.sites default)')
     parser.add_argument('--pmt-qe', type=float, default=defaults.get('pmt_qe'),
                         help='Sampler PMT quantum efficiency passed to the TOF sampler')
     parser.add_argument('--lut-n-simulated', type=float,
