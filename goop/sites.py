@@ -19,6 +19,11 @@ Every entry can be overridden per call, so a one-off checkpoint needs no edit he
 
     create_siren_tof_sampler(ckpt_path="/my/other.ckpt")
 
+or per process with ``GOOP_<KEY>`` (e.g. ``GOOP_Q3_CKPT_DIR=/my/run``), which wins over the
+table. Only `quantile_plib` (s3df) and `pca_plib` sit in shared areas; the SIREN entries are
+the author's own scratch / data directories (group-readable on s3df, not on NERSC
+pscratch), so other users point the GOOP_* variables at their own copies.
+
 The three legs of the comparison, all from the same b05 production so they share one
 voxel grid and one decode:
 
@@ -30,7 +35,7 @@ voxel grid and one decode:
 
 import os
 
-__all__ = ["SITES", "resolve_site", "set_site", "paths"]
+__all__ = ["SITES", "resolve_site", "set_site", "paths", "get"]
 
 SITES = ("nersc", "s3df")
 
@@ -103,5 +108,15 @@ def set_site(site):
 
 
 def paths(site=None):
-    """Return the path dict for `site` (a copy, so callers can mutate it freely)."""
-    return dict(_PATHS[resolve_site(site)])
+    """Return the path dict for `site` (a copy, so callers can mutate it freely), with any
+    ``GOOP_<KEY>`` environment variable taking precedence."""
+    return {k: os.environ.get(f"GOOP_{k.upper()}", v) for k, v in _PATHS[resolve_site(site)].items()}
+
+
+def get(key, fallback=""):
+    """One path for the current site, or `fallback` on a machine the table does not know
+    (so module-level defaults never make an import fail)."""
+    try:
+        return paths().get(key) or fallback
+    except Exception:
+        return fallback

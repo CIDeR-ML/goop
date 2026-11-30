@@ -11,6 +11,7 @@ import h5py
 import numpy as np
 import torch
 
+from .. import sites
 from ..base import TOFSamplerBase
 from .base import (
     DEFAULT_N_SIMULATED,
@@ -376,7 +377,7 @@ class QuantileTOFSampler(QuantileReconMixin, TOFSampler):
         self._tick_ns = float(basis["t_max_ns"]) / max(1, n_bins)
         self._t0_in_ns = bool(
             self._file.attrs.get("t0_in_ns", False)
-            or basis["mode"] == "quantile"
+            or self._stored_mode == "quantile"
             or self._file[self._t0_dset].dtype.kind == "f"
         )
         if verbose:
@@ -467,14 +468,15 @@ class QuantileTOFSampler(QuantileReconMixin, TOFSampler):
         return self._cache_v[rows], self._cache_t[rows], self._cache_q[rows]
 
 
-def create_quantile_tof_sampler(**kwargs) -> QuantileTOFSampler:
+def create_quantile_tof_sampler(siren=None, **kwargs) -> QuantileTOFSampler:
     """Factory for the quantile-LUT leg. `plib_path` defaults to the site's quantile
-    library; pass `combine_every_quantile`."""
-    from ..sites import paths as _site_paths
-
+    library. The quantile stride must match the SIREN this leg is compared with: pass that
+    sampler as `siren=` (its stride is used), or `combine_every_quantile` explicitly. With
+    neither, the site's official q3 training config decides (2 for b05), which is WRONG
+    for the t0-aligned q3 (stride 1)."""
     plib_path = kwargs.pop("plib_path", kwargs.pop("filepath", None))
     if not plib_path:
-        plib_path = _site_paths()["quantile_plib"]
+        plib_path = sites.paths()["quantile_plib"]
         if not plib_path:
             raise ValueError(
                 "no quantile library configured for this site -- pass plib_path= or add "
@@ -487,7 +489,12 @@ def create_quantile_tof_sampler(**kwargs) -> QuantileTOFSampler:
         "pmt_qe": 0.12,
     }
     defaults.update(kwargs)
-    if "combine_every_quantile" not in kwargs:
+    if siren is not None:
+        if kwargs.get("combine_every_quantile", siren._cq) != siren._cq:
+            raise ValueError(f"combine_every_quantile={kwargs['combine_every_quantile']} but the "
+                             f"SIREN uses {siren._cq}: the two legs would sit on different u-grids")
+        defaults["combine_every_quantile"] = siren._cq
+    elif "combine_every_quantile" not in kwargs:
         defaults["combine_every_quantile"] = _q3_stride_or_1()
     return QuantileTOFSampler(plib_path, **defaults)
 
@@ -495,9 +502,8 @@ def create_quantile_tof_sampler(**kwargs) -> QuantileTOFSampler:
 def _q3_stride_or_1():
     """photonlib.combine_every_quantile from the site's train_cfg.yaml, else 1."""
     import yaml
-    from ..sites import paths as _site_paths
 
-    cfg_path = _site_paths().get("q3_cfg")
+    cfg_path = sites.get("q3_cfg")
     if not cfg_path:
         return 1
     try:

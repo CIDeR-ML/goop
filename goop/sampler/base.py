@@ -13,6 +13,7 @@ import h5py
 import numpy as np
 import torch
 
+from .. import sites
 from ..base import TOFSamplerBase
 
 __all__ = [
@@ -22,17 +23,8 @@ __all__ = [
     "DEFAULT_N_SIMULATED",
 ]
 
-def _default_plib_path():
-    """Site's PCA-compressed library, or the historical s3df literal if the site is
-    undetectable (so importing this module never fails on an unknown machine)."""
-    try:
-        from ..sites import paths
-        return paths()["pca_plib"]
-    except Exception:
-        return "/sdf/data/neutrino/youngsam/compressed_plib_b04_quantile_log_n50.h5"
-
-
-DEFAULT_PLIB_PATH = _default_plib_path()
+DEFAULT_PLIB_PATH = sites.get(
+    "pca_plib", "/sdf/data/neutrino/youngsam/compressed_plib_b05_quantile_log_prod_lite_n50.h5")
 DEFAULT_N_SIMULATED = 30_000_000
 
 

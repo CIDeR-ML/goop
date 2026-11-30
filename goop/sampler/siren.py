@@ -33,6 +33,7 @@ import numpy as np
 import torch
 import yaml
 
+from .. import sites
 from .base import DEFAULT_N_SIMULATED, PCATOFSampler, QuantileReconMixin
 
 _nullctx = contextlib.nullcontext
@@ -43,21 +44,12 @@ __all__ = [
 ]
 
 
-def _site_default(key, fallback=""):
-    """Resolve a path from goop.sites without failing on an unrecognized machine."""
-    try:
-        from ..sites import paths
-        return paths().get(key) or fallback
-    except Exception:
-        return fallback
-
-
 # Resolved at import for `from goop.sampler import DEFAULT_*`. The sampler itself
 # re-resolves any path left as None at call time, so goop.sites.set_site() works
 # after import.
-DEFAULT_CKPT_PATH = _site_default("q3_ckpt_dir")
-DEFAULT_CFG_PATH = _site_default("q3_cfg")
-DEFAULT_SIRENTV_SRC = _site_default("sirentv_src")
+DEFAULT_CKPT_PATH = sites.get("q3_ckpt_dir")
+DEFAULT_CFG_PATH = sites.get("q3_cfg")
+DEFAULT_SIRENTV_SRC = sites.get("sirentv_src")
 
 _CKPT_PREFIXES = (
     "_orig_mod.model.",
@@ -106,7 +98,7 @@ class SirenTOFSampler(QuantileReconMixin, PCATOFSampler):
         device: str | torch.device = "cuda:0",
         pmt_qe: float = 0.12,
         n_photon: float | None = None,
-        verbose: bool = False,
+        verbose: bool = True,
         autocast_dtype: torch.dtype | None = None,
         use_checkpoint: bool = False,
         site: str | None = None,
@@ -134,8 +126,7 @@ class SirenTOFSampler(QuantileReconMixin, PCATOFSampler):
         dev = torch.device(device) if isinstance(device, str) else device
 
         # 0. paths
-        from ..sites import paths as _site_paths
-        sp = _site_paths(site)
+        sp = sites.paths(site)
         plib_path = plib_path or sp["quantile_plib"]
         ckpt_path = _latest_ckpt(ckpt_path or sp["q3_ckpt_dir"])
         if cfg_path is None:
@@ -172,10 +163,6 @@ class SirenTOFSampler(QuantileReconMixin, PCATOFSampler):
 
         # 1. voxel metadata, PMT positions, strided u_grid
         basis = PCATOFSampler._read_h5_basis(plib_path, combine_every_quantile=self._cq)
-        if basis["mode"] != "log_quantile":
-            raise ValueError(
-                f"SirenTOFSampler expects plib mode='log_quantile', got {basis['mode']!r}"
-            )
         if basis["pmt_pos"] is None:
             raise ValueError(f"{plib_path} is missing 'pmt_pos' — required for SIREN input")
 
@@ -187,7 +174,7 @@ class SirenTOFSampler(QuantileReconMixin, PCATOFSampler):
             n_components=basis["n_components"],
             log_quantile_C=float(cfg_C) if cfg_C is not None else basis["log_quantile_C"],
             t_max_ns=basis["t_max_ns"],
-            mode=basis["mode"],
+            mode="log_quantile",   # unused: _raw_to_abs below decodes the network's quantiles
             pca_mean=None,
             pca_components=None,
             u_grid=basis["u_grid"],
@@ -264,10 +251,11 @@ class SirenTOFSampler(QuantileReconMixin, PCATOFSampler):
                         np.asarray(f["pmt_norm_pos"][:], dtype=np.float32)
                     ).to(self._device)
                     diff = float((from_file - recomputed).abs().max())
-                    print(
-                        "[SirenTOFSampler] PMT coords: using 'pmt_norm_pos' from the plib, "
-                        f"as training did (max |diff| vs recomputed = {diff:.3g})"
-                    )
+                    if verbose:
+                        print(
+                            "[SirenTOFSampler] PMT coords: using 'pmt_norm_pos' from the plib, "
+                            f"as training did (max |diff| vs recomputed = {diff:.3g})"
+                        )
                     self._norm_pmt_pos = from_file
                 else:
                     print(
@@ -280,6 +268,7 @@ class SirenTOFSampler(QuantileReconMixin, PCATOFSampler):
         # 5. memory-reduction knobs
         self.autocast_dtype = autocast_dtype
         self.use_checkpoint = bool(use_checkpoint)
+        self.verbose = bool(verbose)
 
         # 6. a u_grid/network width mismatch would mis-assign every quantile weight
         #    without raising anywhere downstream, so check it once here
@@ -377,10 +366,11 @@ def create_siren_tof_sampler(**kwargs) -> SirenTOFSampler:
     }
     defaults.update(kwargs)
     sampler = SirenTOFSampler(**defaults)
-    print(
-        f"[goop] SirenTOFSampler: {os.path.basename(sampler._ckpt_path)}, "
-        f"Q={sampler.u_grid.shape[0]}, n_pmts={sampler._n_pmts}, "
-        f"n_photon={sampler._n_photon:.3g}, t0-aligned quantiles={sampler._align_t0}, "
-        f"log_quantile_C={sampler._log_quantile_C:g}"
-    )
+    if sampler.verbose:
+        print(
+            f"[goop] SirenTOFSampler: {os.path.basename(sampler._ckpt_path)}, "
+            f"Q={sampler.u_grid.shape[0]}, n_pmts={sampler._n_pmts}, "
+            f"n_photon={sampler._n_photon:.3g}, t0-aligned quantiles={sampler._align_t0}, "
+            f"log_quantile_C={sampler._log_quantile_C:g}"
+        )
     return sampler

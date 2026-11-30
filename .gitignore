@@ -1,2 +1,6 @@
 __pycache__/
 .benchmarks/
+.ipynb_checkpoints/
+.pytest_cache/
+*.bak*
+waveforms/
