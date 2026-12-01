@@ -242,3 +242,42 @@ def test_load_step_event(tmp_path):
     np.testing.assert_allclose(tns, [500.0, 2000.0])
     np.testing.assert_array_equal(lbl, [1, 1])
     assert pdg is None and n == 2 and de.shape == (2,)
+
+
+def test_load_format3_event(tmp_path):
+    """Format 3: steps from the edep-sim step file, photons from step_deposit's row deltas,
+    interactions through mctruth (step track -> ancestor primary -> interaction)."""
+    import h5py
+    import numpy as np
+
+    spec = importlib.util.spec_from_file_location("run_batch_smoke_mod", str(RUN_BATCH))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    step, mctruth, deposit = tmp_path / "e_step.h5", tmp_path / "e_mctruth.h5", tmp_path / "deposit.h5"
+    with h5py.File(step, "w") as f:
+        g = f.create_group("entry_000000")
+        g["positions"] = np.arange(12, dtype=np.float32).reshape(4, 3)
+        g["t"] = np.array([10, 20, 30, 40], dtype=np.float32)
+        g["de"] = np.ones(4, dtype=np.float32)
+        g["track_id"] = np.array([0, 1, 2, 2], dtype=np.int32)  # rows of the particle table
+    with h5py.File(mctruth, "w") as f:
+        g = f.create_group("entry_000000")
+        g["particle"] = np.array([(0, 0), (1, 1), (2, 1)], dtype=[("track_id", "i4"), ("ancestor_track_id", "i4")])
+        g["primary"] = np.array([(0, 7), (1, 9)], dtype=[("track_id", "i4"), ("interaction_id", "i4")])
+    with h5py.File(deposit, "w") as f:
+        e = f.create_group("entry_000005")
+        e.create_group("volume_0")  # no deposits
+        v = e.create_group("volume_1")
+        v["step_index"] = np.array([1, 2], dtype=np.uint32)  # rows 1 and 3
+        v["photons"] = np.array([2.5, 4.0], dtype=np.float32)
+
+    args = (str(step), str(mctruth), str(deposit), "entry_000000", "entry_000005")
+    pos, nph, tns, lbl, pdg, de, n = module.load_format3_event(*args, "interaction")
+    np.testing.assert_array_equal(pos, [[3, 4, 5], [9, 10, 11]])
+    np.testing.assert_array_equal(nph, [3, 4])
+    np.testing.assert_array_equal(tns, [20, 40])
+    np.testing.assert_array_equal(lbl, [9, 9])
+    assert pdg is None and n == 2
+    np.testing.assert_array_equal(module.load_format3_event(*args, "volume")[3], [1, 1])
+    np.testing.assert_array_equal(module.load_format3_event(*args, "track")[3], [1, 2])

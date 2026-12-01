@@ -99,6 +99,44 @@ def load_step_event(data_path, event_idx):
     pos, nph, tns, lbl, des = (np.concatenate(x) for x in (pos, nph, tns, lbl, des))
     return pos, nph, tns, lbl, None, des, len(pos)
 
+def load_format3_event(step_path, mctruth_path, deposit_path, entry, deposit_entry, label_key):
+    """GOOP inputs for one event of a dprod format-3 production (no jaxtpc needed).
+
+    Steps (positions in mm, t in ns, track_id = row of mctruth's particle table)
+    come from the edep-sim step file, photons per step from JAXTPC's step_deposit
+    (step_index holds row differences), and the interaction from mctruth: a
+    particle's ancestor is a primary, which names its interaction.
+    """
+    import hdf5plugin  # noqa: F401  blosc filters of the production files
+    with h5py.File(step_path, 'r') as f:
+        pos, t, de, tid = (f[entry][k][:] for k in ('positions', 't', 'de', 'track_id'))
+    rows, nph, vol = [], [], []
+    with h5py.File(deposit_path, 'r') as f:
+        for vk, g in f[deposit_entry].items():
+            if 'step_index' not in g:  # a volume without deposits
+                continue
+            rows.append(np.cumsum(g['step_index'][:].astype(np.int64)))
+            nph.append(np.ceil(g['photons'][:]).astype(np.int32))
+            vol.append(np.full(len(rows[-1]), int(vk.split('_')[1]), dtype=np.int32))
+    if not rows:
+        raise ValueError(f'{deposit_path}: {deposit_entry} has no deposits')
+    rows, nph, vol = (np.concatenate(x) for x in (rows, nph, vol))
+    tid = tid[rows].astype(np.int64)
+    if label_key == 'volume':
+        lbl = vol
+    else:
+        with h5py.File(mctruth_path, 'r') as f:
+            particle, primary = f[entry]['particle'][:], f[entry]['primary'][:]
+        anc = particle['ancestor_track_id'][tid].astype(np.int64)
+        if label_key == 'interaction':
+            interaction = np.full(len(particle), -1, dtype=np.int32)
+            interaction[primary['track_id']] = primary['interaction_id']
+            lbl = interaction[anc]
+        else:
+            lbl = tid if label_key == 'track' else anc
+    return (pos[rows].astype(np.float32), nph, t[rows].astype(np.float32), lbl.astype(np.int32),
+            None, de[rows].astype(np.float32), len(rows))
+
 def output_file_complete(path, expected_events, expected_event_offset=None,
                          expected_source_file=None):
     """Return True when an existing output file looks complete."""
@@ -259,6 +297,9 @@ def build_parser(defaults=None):
     parser.add_argument('--step-photons', default=None,
                         help='jaxtpc step file whose per-segment photons replace jaxtpc\'s light step '
                              'on edep-sim input (events matched by dprod event_id)')
+    parser.add_argument('--step-deposit', default=None,
+                        help='JAXTPC step_deposit file of a format-3 production: --data is then the '
+                             'edep-sim *_step.h5 file (its *_mctruth.h5 sits next to it); no jaxtpc needed')
     parser.add_argument('--config', default=defaults['config'],
                         help='Detector geometry YAML')
     parser.add_argument('--dataset', default=defaults['dataset'],
@@ -543,7 +584,7 @@ def main(argv=None):
     if args.overwrite and args.skip_existing:
         raise ValueError('--overwrite and --skip-existing are mutually exclusive')
 
-    step_input = is_step_file(args.data)
+    step_input = args.step_deposit is None and is_step_file(args.data)
     if step_input and label_key != 'volume':
         raise ValueError('jaxtpc step files carry no interaction/track ids; '
                          'use --label-key volume')
@@ -617,7 +658,7 @@ def main(argv=None):
           + ('  (disabled)' if args.voxel_dx <= 0 else ''))
     print(f'  Total pad:      {args.total_pad:,}')
     print(f'  Workers:        {args.workers} {"(serial)" if args.workers == 0 else "(threaded)"}')
-    print(f'  Input format:   {"jaxtpc step (no jaxtpc light sim)" if step_input else "edep-sim"}')
+    print(f'  Input format:   {"format 3 (step + step_deposit)" if args.step_deposit else "jaxtpc step (no jaxtpc light sim)" if step_input else "edep-sim"}')
     print(f'  Deterministic:  {"ON" if args.deterministic else "off"}')
     print(f'  CUDA device:    {torch.cuda.get_device_name(0)}')
     print(f'  Output:         {optical_dir}/')
@@ -630,7 +671,27 @@ def main(argv=None):
         return tuple(None if x is None else torch.as_tensor(x, device='cuda')
                      for x in inputs[:-1]) + (inputs[-1],)
 
-    if step_input:
+    event_ids = event_table = None  # dprod ids per input event, when the input has them
+    if args.step_deposit:
+        import hdf5plugin  # noqa: F401
+        mctruth_path = args.data.replace('_step.h5', '_mctruth.h5')
+        with h5py.File(args.step_deposit, 'r') as f:
+            deposit_entry = {int(f[k].attrs['event_id']): k for k in f if k.startswith('entry_')}
+            n_volumes = int(f[next(iter(deposit_entry.values()))].attrs['n_volumes'])
+        with h5py.File(args.data, 'r') as f:
+            entries = sorted(k for k in f if k.startswith('entry_'))
+            event_table = np.array([tuple(int(f[k].attrs[a]) for a in ('job_id', 'job_event', 'event_id'))
+                                    for k in entries],
+                                   dtype=[('job_id', 'i8'), ('job_event', 'i8'), ('event_id', 'i8')])
+        event_ids = event_table['event_id']
+
+        def prefetch_load(evt_idx):
+            return load_format3_event(args.data, mctruth_path, args.step_deposit, entries[evt_idx],
+                                      deposit_entry[int(event_ids[evt_idx])], label_key)
+
+        def light_inputs(loaded):
+            return to_cuda(loaded)
+    elif step_input:
         with h5py.File(args.data, 'r') as f:
             n_volumes = int(f['entry_000000'].attrs.get('n_volumes', 2))
 
@@ -712,7 +773,7 @@ def main(argv=None):
     print('  Warmup...', end='', flush=True)
     t_warmup = time.time()
     warmup_idx = min(start_event, total_events - 1)
-    seed_for_event(args.seed, warmup_idx)
+    seed_for_event(args.seed, warmup_idx if event_ids is None else int(event_ids[warmup_idx]))
     pos, nph, tns, lbl, pdg, des, _ = light_inputs(prefetch_load(warmup_idx))
     if use_time_window:
         rand_time_tpcs_ns = throw_in_time_window(pos, nph, tns, lbl, time_window_ns=args.time_window_ns, pdgs=pdg, de=des)
@@ -828,6 +889,8 @@ def main(argv=None):
                     n_events=n_in_file,
                     global_event_offset=event_start,
                 )
+                if event_table is not None:  # dprod's event_table id reader
+                    f.create_dataset('events', data=event_table[event_start:event_end])
 
                 # Start workers
                 save_queue = None
@@ -851,7 +914,8 @@ def main(argv=None):
                     future = prefetch.submit(prefetch_load, event_start)
 
                     for evt_idx in range(event_start, event_end):
-                        seed_for_event(args.seed, evt_idx)
+                        # seeded by the dprod event id when there is one: unique across a campaign's files
+                        seed_for_event(args.seed, evt_idx if event_ids is None else int(event_ids[evt_idx]))
                         local_idx = evt_idx - event_start
                         event_key = f'event_{local_idx:03d}'
 
