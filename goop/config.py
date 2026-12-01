@@ -57,7 +57,7 @@ DEFAULT_DELAY_CHAIN = [
         "tau_triplet_ns": 1300.0,
     },
     {"type": "TPBTriexponentialDelay"},
-    {"type": "TTSDelay", "fwhm_ns": 2.4, "apply_transit_time": True},
+    {"type": "TTSDelay", "fwhm_ns": 2.4, "apply_transit_time": False},
 ]
 
 DEFAULT_RUN_CONFIG = {
