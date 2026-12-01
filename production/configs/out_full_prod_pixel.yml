@@ -26,7 +26,7 @@ digitization:
   enabled: true
   n_bits: 15
   pedestal: null
-  max_pe_per_pmt: 90000
+  max_pe_per_pmt: 32768  # gain 1.0: 25 ADC counts per PE, SBND's fraction of full scale
 
 optical:
   device: cuda

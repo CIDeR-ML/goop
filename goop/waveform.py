@@ -260,14 +260,21 @@ class SlicedWaveform:
              Use a coarser value when oversampling to keep chunk t0
              values on the output grid.
         weights : Per-photon weights (default: 1.0 per photon).
+
+        ``attrs["photon_chunk"]`` and ``attrs["photon_offset"]`` give, per input
+        photon, its chunk and the fine bin within that chunk its weight went to
+        (-1 for ignored channels). Chunk order survives convolve and downsample,
+        so ``offsets[chunk] + offset // factor`` locates it on a downsampled grid.
         """
         snap = t0_snap_ns or tick_ns
+        factor = max(1, round(snap / tick_ns))  # fine bins per snap-grid bin
         device = times.device
 
         # Each channel's photons as one run, in their input order (channels
         # outside [0, n_channels) are ignored); each run is sorted below.
         keep = (channels >= 0) & (channels < n_channels)
         ch, by_ch = channels[keep].sort(stable=True)
+        src = torch.arange(len(channels), device=device)[keep][by_ch]  # input index of each photon
         t = times[keep][by_ch]
         w = weights[keep][by_ch] if weights is not None else torch.ones_like(t, dtype=torch.float32)
         counts = torch.bincount(ch, minlength=n_channels).tolist()
@@ -280,19 +287,24 @@ class SlicedWaveform:
                 pmt_id=torch.zeros(0, device=device, dtype=torch.long),
                 tick_ns=tick_ns,
                 n_channels=n_channels,
+                attrs={"photon_chunk": torch.full_like(channels, -1, dtype=torch.long),
+                       "photon_offset": torch.full_like(channels, -1, dtype=torch.long)},
             )
         ends = torch.tensor(counts, device=device).cumsum(0)
         firsts = (ends - torch.tensor(counts, device=device))[active]
         lasts = ends[active] - 1
 
         # Per channel: sort by time and cut out dead time beyond the kernel
-        # extent. Each channel gets its own sort and cumsum, as before, so ties
-        # and the running sum come out the same.
+        # extent. A gap longer than the kernel extent plus one snap bin starts a
+        # new chunk; the time cut there is a whole number of snap bins, keeping
+        # at least kernel extent + one snap bin, so every chunk stays on the snap grid.
         cum_dead = torch.zeros_like(t)
         for a, b in zip(firsts.tolist(), (lasts + 1).tolist()):
             t[a:b], o = t[a:b].sort()
             w[a:b] = w[a:b][o]
-            cum_dead[a + 1:b] = (torch.diff(t[a:b]) - kernel_extent_ns).clamp(min=0).cumsum(0)
+            src[a:b] = src[a:b][o]
+            excess = torch.diff(t[a:b]) - kernel_extent_ns
+            cum_dead[a + 1:b] = (((excess / snap).floor() - 1).clamp(min=0) * snap).cumsum(0)
         diffs = torch.diff(t)
         ch_t0 = torch.zeros(n_channels, device=device, dtype=t.dtype)
         ch_t0[active] = (t[firsts] / snap).floor() * snap
@@ -300,29 +312,38 @@ class SlicedWaveform:
 
         # One histogram per channel, laid end to end.
         n_bins = torch.zeros(n_channels, device=device, dtype=torch.long)
-        n_bins[active] = torch.tensor([int(v / tick_ns) + 1 for v in compressed_t[lasts].tolist()], device=device)
+        # same float32 arithmetic as bin_idx, so the last photon's bin is n_bins - 1
+        n_bins[active] = (compressed_t[lasts] / tick_ns).long() + 1
         hist_start = n_bins.cumsum(0) - n_bins
         bin_idx = torch.minimum((compressed_t / tick_ns).long(), n_bins[ch] - 1)
         adc = torch.zeros(int(n_bins.sum()), device=device, dtype=torch.float32)
         adc.scatter_add_(0, hist_start[ch] + bin_idx, w)
 
         # Chunks: each channel's bin 0, then one per gap longer than the kernel
-        # extent. A post-gap chunk's t0 is the absolute time of its bin 0, on
-        # the fine `tick_ns` grid (NOT `snap`): snapping it to a coarser grid
-        # would break the alignment between bin index and absolute time.
-        gap = torch.nonzero((diffs > kernel_extent_ns) & (ch[1:] == ch[:-1])).squeeze(1) + 1
-        comp_bins = (compressed_t[gap] / tick_ns).long()
-        real_times = ch_t0[ch[gap]] + comp_bins.to(compressed_t.dtype) * tick_ns + cum_dead[gap]
+        # extent plus one snap bin, starting at the snap-aligned bin at or before
+        # its first photon (that bin is still past the previous chunk's kernel tail).
+        gap = torch.nonzero((diffs > kernel_extent_ns + snap) & (ch[1:] == ch[:-1])).squeeze(1) + 1
+        snap_bins = bin_idx[gap] // factor
+        real_times = ch_t0[ch[gap]] + snap_bins.to(compressed_t.dtype) * snap + cum_dead[gap]
         active_t = torch.tensor(active, device=device)
-        starts = torch.cat([hist_start[active_t], hist_start[ch[gap]] + comp_bins])
+        starts = torch.cat([hist_start[active_t], hist_start[ch[gap]] + snap_bins * factor])
         chunk_order = starts.sort(stable=True).indices
+        offsets = torch.cat([starts[chunk_order], adc.new_tensor([adc.numel()], dtype=torch.long)])
+
+        # Each photon's chunk and in-chunk fine bin, from the bin its weight went to.
+        sample = hist_start[ch] + bin_idx
+        chunk = torch.searchsorted(offsets[:-1], sample, right=True) - 1
+        photon_chunk = torch.full_like(channels, -1, dtype=torch.long)
+        photon_offset = torch.full_like(channels, -1, dtype=torch.long)
+        photon_chunk[src], photon_offset[src] = chunk, sample - offsets[chunk]
         return SlicedWaveform(
             adc=adc,
-            offsets=torch.cat([starts[chunk_order], adc.new_tensor([adc.numel()], dtype=torch.long)]),
+            offsets=offsets,
             t0_ns=torch.cat([ch_t0[active_t], real_times])[chunk_order].to(torch.float32),
             pmt_id=torch.cat([active_t, ch[gap]])[chunk_order].long(),
             tick_ns=tick_ns,
             n_channels=n_channels,
+            attrs={"photon_chunk": photon_chunk, "photon_offset": photon_offset},
         )
 
     def deslice(self, fill: Optional[float] = None) -> Waveform:
