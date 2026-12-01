@@ -105,3 +105,16 @@ def test_empty_waveform(device):
     assert conv.adc.numel() == 0 and conv.offsets.tolist() == [0] and conv.n_bins == 16
     down = sw.downsample(10)
     assert down.adc.numel() == 0 and down.offsets.tolist() == [0]
+
+
+def test_from_photons_never_makes_empty_chunks():
+    """A channel's last gap chunk must not start where the next channel's histogram does.
+
+    Its start bin was float32 while the channel length was float64; when they disagreed, the
+    next channel's first chunk came out empty and its samples went to the wrong channel.
+    """
+    g = torch.Generator().manual_seed(1)
+    times = (torch.rand(4000, generator=g) ** 3 * 2e6).float()  # dense early, sparse late: many gap chunks
+    channels = torch.randint(0, 16, (4000,), generator=g)
+    sw = SlicedWaveform.from_photons(times, channels, 0.1, 16, kernel_extent_ns=10000.0, t0_snap_ns=1.0)
+    assert int(torch.diff(sw.offsets).min()) > 0

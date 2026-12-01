@@ -345,6 +345,8 @@ with h5py.File("light_output.h5", "r") as f:
 
 When `digitized=True`, adc is stored as `uint16` with gzip+shuffle for optimal compression. Otherwise stored as `float32`.
 
+`production/run_batch.py` instead writes the combined layout (`simulate(..., combine_labels=True)` + `save_event_light_combined`): one event-level waveform of all simulated labels, and per label its PEs per 1 ns sample. See `production/README.md`.
+
 The TOF sampler also returns a per-photon `source_idx` mapping each detected photon back to its input position, enabling the label-based splitting described above.
 
 ## Extensibility

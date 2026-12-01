@@ -1525,6 +1525,53 @@ class TestLabeledMode:
         for sw in out:
             assert isinstance(sw, SlicedWaveform)
 
+    def test_combine_labels_keeps_each_labels_pe(self, tmp_path):
+        """One waveform for all labels; each label's PEs land on its grid and survive save/load."""
+        import h5py
+        from goop import load_event_light, save_event_light_combined, write_config_light
+        class SpreadSampler:  # photons near their own step's time: ms-scale times, many chunks per channel
+            n_channels = 4
+
+            def sample(self, pos, n_photons, t_step):
+                src = torch.repeat_interleave(torch.arange(len(pos)), torch.poisson(n_photons * 0.2).long())
+                return t_step[src] + 20 * torch.rand(len(src)), torch.randint(0, 4, (len(src),)), src
+
+        torch.manual_seed(0)
+        sim = OpticalSimulator(OpticalSimConfig(
+            tof_sampler=SpreadSampler(), delays=Delays([]),
+            kernel=RLCKernel(duration_ns=500.0, device=DEVICE),
+            device="cpu", tick_ns=1.0, oversample=10, gain=-20.0,
+        ))
+        pos = torch.zeros(300, 3, device=DEVICE)
+        nph = torch.full((300,), 100.0, device=DEVICE)
+        tns = torch.rand(300, device=DEVICE) * 3e6
+        lbl = torch.arange(300, device=DEVICE) % 3
+        sw = sim.simulate(pos, nph, tns, labels=lbl, stitched=True, combine_labels=True)
+
+        label_pe = sw.attrs["label_pe"]
+        assert sorted(label_pe) == [0, 1, 2] and sw.n_chunks > 100
+        for index, count, pe_counts in label_pe.values():
+            assert int(count.sum()) == int(pe_counts.sum()) > 0  # every PE found its sample
+            assert int(index.max()) < sw.adc.numel()
+        assert sum(int(pe.sum()) for _, _, pe in label_pe.values()) == int(sw.attrs["pe_counts"].sum())
+
+        with h5py.File(tmp_path / "evt.h5", "w") as f:
+            write_config_light(f, sim.config, label_key="interaction", n_labels=0)
+            save_event_light_combined(f, "event_000", sw, pos.numpy(), nph.numpy(), tns.numpy(), lbl.numpy())
+        with h5py.File(tmp_path / "evt.h5", "r") as f:
+            [back] = load_event_light(f, "event_000")
+        assert torch.equal(back.adc, sw.adc)
+        for label, (index, count, pe_counts) in label_pe.items():
+            for saved, kept in zip(back.attrs["label_pe"][label], (index, count, pe_counts)):
+                assert torch.equal(saved, kept)
+
+    def test_sample_index_tolerates_t0_rounding(self):
+        """A chunk's float32 t0 can round past its first photon, which must still map to sample 0."""
+        sw = SlicedWaveform(adc=torch.zeros(5), offsets=torch.tensor([0, 5]), t0_ns=torch.tensor([3_000_000.5]),
+                            pmt_id=torch.tensor([2]), tick_ns=1.0, n_channels=4)
+        times = torch.tensor([3_000_000.25, 3_000_001.75, 3_000_006.0, 3_000_001.75])
+        assert sw.sample_index(times, torch.tensor([2, 2, 2, 1])).tolist() == [0, 1, -1, -1]
+
     def test_per_label_pe_counts_split_when_disjoint(self):
         """Two disjoint label groups should each carry roughly half the PEs."""
         sim = self._sim()

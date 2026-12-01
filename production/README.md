@@ -55,8 +55,8 @@ python3 production/run_batch.py \
 | `--events-per-file`                                  | 1000                                                                  | Events per output HDF5 file                                                                                                         |
 | `--label-key`                                        | `interaction`                                                         | Per-waveform label: `interaction`, `track`, `ancestor`, or `volume`                                                                 |
 | `--n-bits`                                           | 15                                                                    | ADC bit depth                                                                                                                       |
-| `--pedestal`                                         | `0.9 * (2^n_bits - 1)`                                                | ADC pedestal value                                                                                                                  |
-| `--max-pe-per-pmt`                                   | 90000                                                                 | PE scale for gain calculation                                                                                                       |
+| `--pedestal`                                         | `round(0.9 * (2^n_bits - 1))`                                         | ADC pedestal value                                                                                                                  |
+| `--max-pe-per-pmt`                                   | 32768                                                                 | Gain is 2^n_bits / this (1.0: 25 ADC/PE)                                                                                                 |
 | `--no-digitize`                                      | (digitize ON)                                                         | Disable ADC digitization                                                                                                            |
 | `--dark-noise`                                       | off                                                                   | Enable dark noise                                                                                                                   |
 | `--dark-noise-rate`                                  | 2000.0                                                                | Dark noise rate in Hz                                                                                                               |
@@ -318,14 +318,21 @@ One file type per batch, split by `events_per_file`:
 
 /event_{NNN}/
     attrs: source_event_idx, n_labels
-    label_{id}/                            one per unique label value
-        adc         (N,) uint16            ADC samples (if digitized)
-                    (N,) float32           raw signal (if not digitized)
-        offsets     (K+1,) int64           CSR chunk boundaries
-        t0_ns       (K,) float32           real-time origin per chunk (ns)
-        pmt_id      (K,) int32             PMT channel index per chunk
-        pe_counts   (C,) int32             PE count per PMT channel
+    adc         (N,) uint16            combined ADC samples of all simulated labels (if digitized)
+                (N,) float32           raw signal (if not digitized)
+    offsets     (K+1,) int64           CSR chunk boundaries
+    t0_ns       (K,) float32           real-time origin per chunk (ns)
+    pmt_id      (K,) int32             PMT channel index per chunk
+    pe_counts   (C,) int32             PE count per PMT channel (all labels, plus dark noise)
+    label_{id}/                        one per simulated label value
+        pe_index    (M,) uint32        adc sample index of each 1 ns bin holding this label's PEs
+        pe_count    (M,) uint32        PEs in that bin (before the SER and its gain jitter)
+        pe_counts   (C,) int32         this label's PE count per PMT channel
+        tpc_*                          the label's input segments (positions, photons, times, dE, PDG)
 ```
+
+`load_event_light` returns the combined waveform with `attrs["label_pe"] = {label: (pe_index, pe_count, pe_counts)}`.
+To get one label's PEs on the waveform grid: `torch.zeros(len(adc)).index_add_(0, pe_index, pe_count.float())`.
 
 **Decode:**
 

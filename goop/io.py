@@ -78,16 +78,12 @@ def _write_sliced_waveform(
     group: h5py.Group,
     waveform: SlicedWaveform,
     digitized: bool,
-    n_bits: int = 0,
 ) -> None:
     """Write a single SlicedWaveform to *group*."""
     adc_np = waveform.adc.cpu().numpy()
-    adc_kwargs = {"compression": "gzip", "shuffle": True}
     if digitized:
         adc_np = adc_np.clip(0, 65535).round().astype(np.uint16)
-        if n_bits > 0:
-            adc_kwargs["scaleoffset"] = n_bits
-    group.create_dataset("adc", data=adc_np, **adc_kwargs)
+    group.create_dataset("adc", data=adc_np, compression="gzip", shuffle=True)
     group.create_dataset("offsets", data=waveform.offsets.cpu().numpy().astype(np.int64), compression="gzip")
     group.create_dataset("t0_ns", data=waveform.t0_ns.cpu().numpy().astype(np.float32), compression="gzip")
     group.create_dataset("pmt_id", data=waveform.pmt_id.cpu().numpy().astype(np.int32), compression="gzip")
@@ -138,8 +134,8 @@ def save_event_light_w_tpc(
     waveforms : list[SlicedWaveform]
         One waveform per detector volume (from separate GOOP runs).
     n_bits : int
-        When > 0 and *digitized* is True, passed as ``scaleoffset`` to the
-        ``adc`` dataset for better compression (e.g. 14 for a 14-bit ADC).
+        Unused, kept for existing callers: ``adc`` is stored as uint16 with
+        shuffle + gzip, which compresses better than ``scaleoffset``.
     positions : np.ndarray
         (N, 3) array of interaction positions
     n_photons : np.ndarray
@@ -168,7 +164,7 @@ def save_event_light_w_tpc(
             vol_grp.create_dataset("pe_counts", data=pe_np.astype(np.int32), compression="gzip")
 
         # Waveform data
-        _write_sliced_waveform(vol_grp, wvfm, digitized, n_bits)
+        _write_sliced_waveform(vol_grp, wvfm, digitized)
         # TPC data
         mask = labels == label_val
         _write_tpc_data(
@@ -193,8 +189,8 @@ def save_event_light(
     waveforms : list[SlicedWaveform]
         One waveform per detector volume (from separate GOOP runs).
     n_bits : int
-        When > 0 and *digitized* is True, passed as ``scaleoffset`` to the
-        ``adc`` dataset for better compression (e.g. 14 for a 14-bit ADC).
+        Unused, kept for existing callers: ``adc`` is stored as uint16 with
+        shuffle + gzip, which compresses better than ``scaleoffset``.
     """
     evt = f.create_group(event_key)
     evt.attrs["source_event_idx"] = source_event_idx
@@ -211,7 +207,65 @@ def save_event_light(
             vol_grp.create_dataset("pe_counts", data=pe_np.astype(np.int32), compression="gzip")
 
         # Waveform data
-        _write_sliced_waveform(vol_grp, wvfm, digitized, n_bits)
+        _write_sliced_waveform(vol_grp, wvfm, digitized)
+
+
+def save_event_light_combined(
+    f: h5py.File,
+    event_key: str,
+    waveform: SlicedWaveform,
+    positions: np.ndarray,
+    n_photons: np.ndarray,
+    t_step: np.ndarray,
+    labels: np.ndarray,
+    de: np.ndarray = None,
+    pdg: np.ndarray = None,
+    source_event_idx: int = 0,
+    digitized: bool = False,
+) -> None:
+    """Save one event from ``simulate(..., combine_labels=True)``.
+
+    The combined waveform (``adc``, ``offsets``, ``t0_ns``, ``pmt_id``,
+    ``pe_counts``) goes at event level. Each simulated label gets a
+    ``label_<id>`` group with its PEs per output sample (``pe_index`` into
+    ``adc``, ``pe_count``), its per-channel ``pe_counts`` and its TPC data.
+    """
+    evt = f.create_group(event_key)
+    evt.attrs["source_event_idx"] = source_event_idx
+    label_pe = waveform.attrs["label_pe"]
+    evt.attrs["n_labels"] = len(label_pe)
+    evt.create_dataset("pe_counts", data=_to_numpy(waveform.attrs["pe_counts"]).astype(np.int32), compression="gzip")
+    _write_sliced_waveform(evt, waveform, digitized)
+    for lbl, (index, count, pe_counts) in label_pe.items():
+        g = evt.create_group(f"label_{lbl}")
+        g.create_dataset("pe_index", data=_to_numpy(index).astype(np.uint32), compression="gzip", shuffle=True)
+        g.create_dataset("pe_count", data=_to_numpy(count).astype(np.uint32), compression="gzip", shuffle=True)
+        g.create_dataset("pe_counts", data=_to_numpy(pe_counts).astype(np.int32), compression="gzip")
+        mask = labels == lbl
+        _write_tpc_data(
+            g, positions[mask], n_photons[mask], t_step[mask], lbl,
+            de=de[mask] if de is not None else None,
+            pdg=pdg[mask] if pdg is not None else None,
+        )
+
+
+def _read_combined(evt, label_keys, tick_ns, n_channels, pedestal, device) -> SlicedWaveform:
+    """The event-level waveform of a combined-layout event, with ``attrs["label_pe"]``."""
+    def t(d):
+        return torch.tensor(d[:].astype(np.int64), device=device)
+    label_pe = {
+        int(k.split("_", 1)[1]): (t(evt[k]["pe_index"]), t(evt[k]["pe_count"]), t(evt[k]["pe_counts"]))
+        for k in label_keys
+    }
+    return SlicedWaveform(
+        adc=torch.tensor(evt["adc"][:], dtype=torch.float32, device=device),
+        offsets=t(evt["offsets"]),
+        t0_ns=torch.tensor(evt["t0_ns"][:], dtype=torch.float32, device=device),
+        pmt_id=t(evt["pmt_id"]),
+        tick_ns=tick_ns,
+        n_channels=n_channels,
+        attrs={"pedestal": pedestal, "pe_counts": t(evt["pe_counts"]), "label_pe": label_pe},
+    )
 
 
 def load_event_light_w_tpc(
@@ -245,29 +299,26 @@ def load_event_light_w_tpc(
 
     wf_result = []
     tpc_result = []
+    if "adc" in evt:  # combined layout: one event-level waveform; label groups hold PEs + TPC data
+        wf_result.append(_read_combined(evt, label_keys, tick_ns, n_channels, pedestal, device))
     for lk in label_keys:
         g = evt[lk]
         label_val = int(lk.split("_", 1)[1])
 
-        # Waveform
-        adc = torch.tensor(g["adc"][:], dtype=torch.float32, device=device)
-        offsets = torch.tensor(g["offsets"][:], dtype=torch.long, device=device)
-        t0_ns = torch.tensor(g["t0_ns"][:], dtype=torch.float32, device=device)
-        pmt_id = torch.tensor(g["pmt_id"][:], dtype=torch.long, device=device)
-
-        attrs: dict = {"label": label_val, "pedestal": pedestal}
-        if "pe_counts" in g:
-            attrs["pe_counts"] = torch.tensor(g["pe_counts"][:], dtype=torch.long, device=device)
-
-        wf_result.append(SlicedWaveform(
-            adc=adc,
-            offsets=offsets,
-            t0_ns=t0_ns,
-            pmt_id=pmt_id,
-            tick_ns=tick_ns,
-            n_channels=n_channels,
-            attrs=attrs,
-        ))
+        # Waveform (per-label layout)
+        if "adc" in g:
+            attrs: dict = {"label": label_val, "pedestal": pedestal}
+            if "pe_counts" in g:
+                attrs["pe_counts"] = torch.tensor(g["pe_counts"][:], dtype=torch.long, device=device)
+            wf_result.append(SlicedWaveform(
+                adc=torch.tensor(g["adc"][:], dtype=torch.float32, device=device),
+                offsets=torch.tensor(g["offsets"][:], dtype=torch.long, device=device),
+                t0_ns=torch.tensor(g["t0_ns"][:], dtype=torch.float32, device=device),
+                pmt_id=torch.tensor(g["pmt_id"][:], dtype=torch.long, device=device),
+                tick_ns=tick_ns,
+                n_channels=n_channels,
+                attrs=attrs,
+            ))
 
         # TPC
         tpc_positions = torch.tensor(g["tpc_positions"][:], dtype=torch.float32, device=device)
@@ -298,7 +349,9 @@ def load_event_light(
     """Load per-label :class:`SlicedWaveform` objects for one event.
 
     Returns a list of SlicedWaveforms (one per label). To get the combined
-    signal, deslice each and sum the resulting dense waveforms.
+    signal, deslice each and sum the resulting dense waveforms. A combined-
+    layout event (``save_event_light_combined``) returns its one waveform,
+    with ``attrs["label_pe"]``.
     """
     cfg = f["config"].attrs
     tick_ns = float(cfg["tick_ns"])
@@ -312,6 +365,9 @@ def load_event_light(
         [k for k in evt.keys() if k.startswith("label_")],
         key=lambda k: int(k.split("_", 1)[1]),
     )
+
+    if "adc" in evt:  # combined layout (save_event_light_combined)
+        return [_read_combined(evt, label_keys, tick_ns, n_channels, pedestal, device)]
 
     result = []
     for lk in label_keys:

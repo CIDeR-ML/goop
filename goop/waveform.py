@@ -242,6 +242,21 @@ class SlicedWaveform:
         """Return ADC data for chunk k."""
         return self.adc[self.offsets[k]:self.offsets[k + 1]]
 
+    def sample_index(self, times: torch.Tensor, channels: torch.Tensor) -> torch.Tensor:
+        """Index into ``adc`` of the sample each (time ns, channel) falls in; -1 if in no chunk."""
+        if self.n_chunks == 0 or times.numel() == 0:
+            return torch.full(times.shape, -1, dtype=torch.long, device=times.device)
+        t0 = self.t0_ns.double()
+        key = self.pmt_id.double() * 1e12 + t0  # orders chunks by (channel, start time)
+        order = key.argsort()
+        # A post-gap chunk's float32 t0 can round past its own first photon; chunks only start after
+        # gaps longer than the kernel, so whatever lies within one tick before a t0 belongs to it.
+        pos = torch.searchsorted(key[order], channels.double() * 1e12 + times.double() + self.tick_ns, right=True)
+        k = order[(pos - 1).clamp(min=0)]
+        j = ((times.double() - t0[k]) / self.tick_ns).floor().long().clamp(min=0)
+        ok = (self.pmt_id[k] == channels) & (j < self.offsets[k + 1] - self.offsets[k])
+        return torch.where(ok, self.offsets[k] + j, -1)
+
     @staticmethod
     def from_photons(
         times: torch.Tensor,
@@ -300,7 +315,8 @@ class SlicedWaveform:
 
         # One histogram per channel, laid end to end.
         n_bins = torch.zeros(n_channels, device=device, dtype=torch.long)
-        n_bins[active] = torch.tensor([int(v / tick_ns) + 1 for v in compressed_t[lasts].tolist()], device=device)
+        # same float32 arithmetic as bin_idx, so the last photon's bin is n_bins - 1
+        n_bins[active] = (compressed_t[lasts] / tick_ns).long() + 1
         hist_start = n_bins.cumsum(0) - n_bins
         bin_idx = torch.minimum((compressed_t / tick_ns).long(), n_bins[ch] - 1)
         adc = torch.zeros(int(n_bins.sum()), device=device, dtype=torch.float32)
@@ -311,7 +327,7 @@ class SlicedWaveform:
         # the fine `tick_ns` grid (NOT `snap`): snapping it to a coarser grid
         # would break the alignment between bin index and absolute time.
         gap = torch.nonzero((diffs > kernel_extent_ns) & (ch[1:] == ch[:-1])).squeeze(1) + 1
-        comp_bins = (compressed_t[gap] / tick_ns).long()
+        comp_bins = bin_idx[gap]  # the bin its first photon went to, never past its channel's end
         real_times = ch_t0[ch[gap]] + comp_bins.to(compressed_t.dtype) * tick_ns + cum_dead[gap]
         active_t = torch.tensor(active, device=device)
         starts = torch.cat([hist_start[active_t], hist_start[ch[gap]] + comp_bins])
