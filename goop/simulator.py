@@ -233,6 +233,7 @@ class OpticalSimulator:
         subtract_t0: bool = False,
         add_baseline_noise: bool = True,
         label_batch_size: Optional[int] = None,
+        combine_labels: bool = False,
     ) -> Union[SlicedWaveform, Waveform, List[SlicedWaveform]]:
         """
         Run the full optical simulation pipeline.
@@ -250,6 +251,11 @@ class OpticalSimulator:
             batch.  When the number of unique labels exceeds this, they are
             processed in batches to limit GPU memory.  TOF sampling and delays
             are still computed once for all labels.
+        combine_labels : bool
+            With *labels*: return one waveform of every simulated label instead
+            of one per label. When stitched, ``attrs["label_pe"]`` maps each
+            label to ``(index, count, pe_counts)``: its PEs per output sample
+            (``index`` into ``adc``) and per channel.
 
         Returns
         -------
@@ -303,6 +309,11 @@ class OpticalSimulator:
                 unique_labels_to_simulate = unique_tpc_labels
 
             photon_labels = labels[source_idx] if times.numel() > 0 else torch.empty(0, dtype=torch.long, device=device)
+            if combine_labels:  # simulate the selected labels' photons together, below
+                keep = torch.isin(photon_labels, unique_labels_to_simulate)
+                times, channels, photon_labels = times[keep], channels[keep], photon_labels[keep]
+
+        if labels is not None and not combine_labels:
             n_labels = len(unique_labels_to_simulate)
             bs = label_batch_size or n_labels
             sliced_results: List[SlicedWaveform] = []
@@ -324,7 +335,8 @@ class OpticalSimulator:
 
             return results
 
-        # Unlabeled mode
+        # Unlabeled mode, or the combined waveform of the selected labels
+        n_signal = times.shape[0]
         if cfg.aux_photon_sources and times.numel() > 0:
             t_start, t_end = times.min().item(), times.max().item()
             for source in cfg.aux_photon_sources:
@@ -334,8 +346,18 @@ class OpticalSimulator:
                     channels = torch.cat([channels, aux_ch])
 
         sw = self._simulate(times, channels)
-        if stitched:
-            return self._finalize(sw, add_baseline_noise)
-        else:
-            wf = sw.deslice(fill=deslice_fill)
-            return self._finalize(wf, add_baseline_noise)
+        chunk, offset = sw.attrs.pop("photon_chunk"), sw.attrs.pop("photon_offset")
+        if not stitched:
+            return self._finalize(sw.deslice(fill=deslice_fill), add_baseline_noise)
+        sw = self._finalize(sw, add_baseline_noise)
+        if labels is not None:  # combine_labels: each label's PEs (aux sources excluded) on sw's grid
+            # the output sample each PE's charge went to; chunk order survives convolve and downsample
+            chunk, offset = chunk[:n_signal], offset[:n_signal]
+            idx = sw.offsets[chunk.clamp(min=0)] + offset // cfg.oversample
+            sw.attrs["label_pe"] = {}
+            for lbl in unique_labels_to_simulate.tolist():
+                m = photon_labels == lbl
+                index, count = torch.unique(idx[m & (chunk >= 0)], return_counts=True)
+                pe_counts = torch.bincount(channels[:n_signal][m], minlength=cfg.n_channels)
+                sw.attrs["label_pe"][lbl] = (index, count, pe_counts)
+        return sw

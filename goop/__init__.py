@@ -18,7 +18,10 @@ from .delays import (
 )
 from .diff_simulator import DifferentiableOpticalSimulator
 from .digitize import DigitizationConfig
-from .io import load_event_light, save_event_light, write_config_light, save_event_light_w_tpc, load_event_light_w_tpc
+from .io import (
+    load_event_light, save_event_light, write_config_light, save_event_light_w_tpc, load_event_light_w_tpc,
+    save_event_light_combined,
+)
 from .kernels import (
     Response,
     RLCKernel,
@@ -92,5 +95,6 @@ __all__ = [
     "voxelize",
     "write_config_light",
     "save_event_light",
+    "save_event_light_combined",
     "load_event_light",
 ]

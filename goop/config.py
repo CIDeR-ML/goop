@@ -89,7 +89,9 @@ DEFAULT_RUN_CONFIG = {
         "enabled": True,
         "n_bits": 15,
         "pedestal": None,
-        "max_pe_per_pmt": 90_000,
+        # gain = 2^n_bits / max_pe_per_pmt = 1.0: 25 ADC counts per PE on 15 bits,
+        # SBND's fraction of full scale (12.5 ADC/PE on 14 bits, arXiv:2610.11782)
+        "max_pe_per_pmt": 32_768,
     },
     "optical": {
         "device": "cuda",
@@ -462,8 +464,9 @@ def resolve_digitization(config: Mapping[str, Any]) -> dict[str, Any]:
     n_bits = int(digitization.get("n_bits", 15))
     pedestal = digitization.get("pedestal")
     if pedestal is None:
-        pedestal = 0.9 * ((1 << n_bits) - 1)
-    max_pe_per_pmt = float(digitization.get("max_pe_per_pmt", 90_000))
+        pedestal = 0.9 * ((1 << n_bits) - 1)  # 90% of range for the negative pulse, as SBND (arXiv:2406.07514)
+    pedestal = round(pedestal)  # digitized baselines are integers; the stored pedestal must match them
+    max_pe_per_pmt = float(digitization.get("max_pe_per_pmt", 32_768))
     gain = (2 ** n_bits) / max_pe_per_pmt
     return {
         "enabled": enabled,

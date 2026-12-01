@@ -1525,6 +1525,56 @@ class TestLabeledMode:
         for sw in out:
             assert isinstance(sw, SlicedWaveform)
 
+    def test_combine_labels_keeps_each_labels_pe(self, tmp_path):
+        """One waveform for all labels: each label's PEs sit exactly where their charge went,
+        chunks stay on the output grid at ms times, and everything survives save/load."""
+        import h5py
+        from goop import load_event_light, save_event_light_combined, write_config_light
+        from goop.base import ConvolutionKernelBase
+
+        class DeltaKernel(ConvolutionKernelBase):  # output = PE histogram, so placement is checkable
+            def __call__(self):
+                return torch.ones(1)
+
+            def with_tick_ns(self, tick_ns):
+                return self
+        class SpreadSampler:  # photons near their own step's time: ms-scale times, many chunks per channel
+            n_channels = 4
+
+            def sample(self, pos, n_photons, t_step):
+                src = torch.repeat_interleave(torch.arange(len(pos)), torch.poisson(n_photons * 0.2).long())
+                return t_step[src] + 20 * torch.rand(len(src)), torch.randint(0, 4, (len(src),)), src
+
+        torch.manual_seed(0)
+        sim = OpticalSimulator(OpticalSimConfig(
+            tof_sampler=SpreadSampler(), delays=Delays([]), kernel=DeltaKernel(),
+            device="cpu", tick_ns=1.0, oversample=10, gain=1.0,
+        ))
+        pos = torch.zeros(300, 3, device=DEVICE)
+        nph = torch.full((300,), 100.0, device=DEVICE)
+        tns = torch.rand(300, device=DEVICE) * 3e6
+        lbl = torch.arange(300, device=DEVICE) % 3
+        sw = sim.simulate(pos, nph, tns, labels=lbl, stitched=True, combine_labels=True)
+
+        label_pe = sw.attrs["label_pe"]
+        assert sorted(label_pe) == [0, 1, 2] and sw.n_chunks > 100
+        placed = torch.zeros_like(sw.adc)
+        for index, count, pe_counts in label_pe.values():
+            assert int(count.sum()) == int(pe_counts.sum()) > 0  # every PE found its sample
+            placed.index_add_(0, index, count.float())
+        assert torch.equal(placed, torch.round(sw.adc * 10))  # 10x oversampling averages fine bins
+        assert torch.equal(sw.t0_ns, sw.t0_ns.round())  # every chunk on the 1 ns output grid
+
+        with h5py.File(tmp_path / "evt.h5", "w") as f:
+            write_config_light(f, sim.config, label_key="interaction", n_labels=0)
+            save_event_light_combined(f, "event_000", sw)
+        with h5py.File(tmp_path / "evt.h5", "r") as f:
+            [back] = load_event_light(f, "event_000")
+        assert torch.equal(back.adc, sw.adc)
+        for label, (index, count, pe_counts) in label_pe.items():
+            for saved, kept in zip(back.attrs["label_pe"][label], (index, count, pe_counts)):
+                assert torch.equal(saved, kept)
+
     def test_per_label_pe_counts_split_when_disjoint(self):
         """Two disjoint label groups should each carry roughly half the PEs."""
         sim = self._sim()
