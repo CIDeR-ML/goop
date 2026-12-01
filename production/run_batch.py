@@ -49,7 +49,7 @@ from goop.config import (
     resolve_digitization,
     sampler_config,
 )
-from goop.io import write_config_light, save_event_light, save_event_light_combined
+from goop.io import write_config_light, save_event_light_combined
 from goop.utils import voxelize, throw_in_time_window
 
 
@@ -244,15 +244,6 @@ def voxelize_labeled(pos_mm, n_photons, t_step_ns, labels, dx,
             torch.cat(npv_all),
             torch.cat(tv_all),
             torch.cat(lbl_all))
-
-
-def _as_numpy(x):
-    """Convert tensor/array-like values to host numpy arrays for HDF5 writes."""
-    if x is None:
-        return None
-    if isinstance(x, torch.Tensor):
-        return x.detach().cpu().numpy()
-    return np.asarray(x)
 
 
 def build_parser(defaults=None):
@@ -750,26 +741,8 @@ def main(argv=None):
         """Save a single event to HDF5. Thread-safe via file_lock."""
         event_key, waveforms_cpu, source_idx = item
         with file_lock:
-            save_event_light(
-                f, event_key, waveforms_cpu,
-                source_event_idx=source_idx,
-                digitized=include_digitize,
-                n_bits=n_bits if include_digitize else 0)
-
-    def save_one_event_with_tpc(f, item):
-        """Save a single event to HDF5 with TPC data. Thread-safe via file_lock."""
-        event_key, waveforms_cpu, source_idx, positions, n_photons, t_step, labels, de, pdg = item
-        with file_lock:
-            save_event_light_combined(
-                f, event_key, waveforms_cpu[0],
-                positions=positions,
-                n_photons=n_photons,
-                t_step=t_step,
-                labels=labels,
-                de=de,
-                pdg=pdg,
-                source_event_idx=source_idx,
-                digitized=include_digitize)
+            save_event_light_combined(f, event_key, waveforms_cpu[0],
+                                      source_event_idx=source_idx, digitized=include_digitize)
 
     def save_worker(f, q):
         """Worker thread: pull items from queue, save to HDF5."""
@@ -777,8 +750,7 @@ def main(argv=None):
             item = q.get()
             if item is None:
                 break
-            #save_one_event(f, item)
-            save_one_event_with_tpc(f, item)
+            save_one_event(f, item)
             q.task_done()
 
     def waveforms_to_cpu(waveforms):
@@ -909,17 +881,6 @@ def main(argv=None):
                             des = rand_time_tpcs_ns["de"]
                             n_after = pos_mm.shape[0]
 
-                        # Snapshot the post-window, pre-voxelization per-segment
-                        # arrays as numpy. These are the TPC inputs saved alongside
-                        # the simulated waveforms; voxelization is only a simulator
-                        # acceleration path.
-                        raw_pos = _as_numpy(pos_mm)
-                        raw_nph = _as_numpy(n_ph)
-                        raw_tns = _as_numpy(t_ns)
-                        raw_lbl = _as_numpy(labels)
-                        raw_pdg = _as_numpy(pdgs)
-                        raw_des = _as_numpy(des)
-
                         sim_pos, sim_nph, sim_tns, sim_labels = pos_mm, n_ph, t_ns, labels
                         t_vox = 0.0
                         if args.voxel_dx > 0:
@@ -949,13 +910,12 @@ def main(argv=None):
                         # 4. GPU → CPU transfer + save (serial or queued)
                         t0 = time.time()
                         waveforms_cpu = waveforms_to_cpu(waveforms)
-                        item = (event_key, waveforms_cpu, evt_idx,
-                                raw_pos, raw_nph, raw_tns, raw_lbl, raw_des, raw_pdg)
+                        item = (event_key, waveforms_cpu, evt_idx)
 
                         if num_workers > 0:
                             save_queue.put(item)
                         else:
-                            save_one_event_with_tpc(f, item)
+                            save_one_event(f, item)
                         t_save = time.time() - t0
 
                         t_total = t_load + t_light + t_vox + t_goop_elapsed + t_save
@@ -974,7 +934,6 @@ def main(argv=None):
                         del deposits, waveforms, waveforms_cpu
                         del pos_mm, n_ph, t_ns, labels, pdgs, des
                         del sim_pos, sim_nph, sim_tns, sim_labels
-                        del raw_pos, raw_nph, raw_tns, raw_lbl, raw_pdg, raw_des
                         gc.collect()
 
                 # Wait for workers to finish

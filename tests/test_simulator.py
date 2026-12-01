@@ -1557,7 +1557,7 @@ class TestLabeledMode:
 
         with h5py.File(tmp_path / "evt.h5", "w") as f:
             write_config_light(f, sim.config, label_key="interaction", n_labels=0)
-            save_event_light_combined(f, "event_000", sw, pos.numpy(), nph.numpy(), tns.numpy(), lbl.numpy())
+            save_event_light_combined(f, "event_000", sw)
         with h5py.File(tmp_path / "evt.h5", "r") as f:
             [back] = load_event_light(f, "event_000")
         assert torch.equal(back.adc, sw.adc)

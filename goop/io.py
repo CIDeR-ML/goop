@@ -215,12 +215,6 @@ def save_event_light_combined(
     f: h5py.File,
     event_key: str,
     waveform: SlicedWaveform,
-    positions: np.ndarray,
-    n_photons: np.ndarray,
-    t_step: np.ndarray,
-    labels: np.ndarray,
-    de: np.ndarray = None,
-    pdg: np.ndarray = None,
     source_event_idx: int = 0,
     digitized: bool = False,
 ) -> None:
@@ -229,7 +223,7 @@ def save_event_light_combined(
     The combined waveform (``adc``, ``offsets``, ``t0_ns``, ``pmt_id``,
     ``pe_counts``) goes at event level. Each simulated label gets a
     ``label_<id>`` group with its PEs per output sample (``pe_index`` into
-    ``adc``, ``pe_count``), its per-channel ``pe_counts`` and its TPC data.
+    ``adc``, ``pe_count``) and its per-channel ``pe_counts``.
     """
     evt = f.create_group(event_key)
     evt.attrs["source_event_idx"] = source_event_idx
@@ -242,12 +236,6 @@ def save_event_light_combined(
         g.create_dataset("pe_index", data=_to_numpy(index).astype(np.uint32), compression="gzip", shuffle=True)
         g.create_dataset("pe_count", data=_to_numpy(count).astype(np.uint32), compression="gzip", shuffle=True)
         g.create_dataset("pe_counts", data=_to_numpy(pe_counts).astype(np.int32), compression="gzip")
-        mask = labels == lbl
-        _write_tpc_data(
-            g, positions[mask], n_photons[mask], t_step[mask], lbl,
-            de=de[mask] if de is not None else None,
-            pdg=pdg[mask] if pdg is not None else None,
-        )
 
 
 def _read_combined(evt, label_keys, tick_ns, n_channels, pedestal, device) -> SlicedWaveform:
@@ -300,26 +288,29 @@ def load_event_light_w_tpc(
 
     wf_result = []
     tpc_result = []
-    if "adc" in evt:  # combined layout: one event-level waveform; label groups hold PEs + TPC data
-        wf_result.append(_read_combined(evt, label_keys, tick_ns, n_channels, pedestal, device))
     for lk in label_keys:
         g = evt[lk]
         label_val = int(lk.split("_", 1)[1])
 
-        # Waveform (per-label layout)
-        if "adc" in g:
-            attrs: dict = {"label": label_val, "pedestal": pedestal}
-            if "pe_counts" in g:
-                attrs["pe_counts"] = torch.tensor(g["pe_counts"][:], dtype=torch.long, device=device)
-            wf_result.append(SlicedWaveform(
-                adc=torch.tensor(g["adc"][:], dtype=torch.float32, device=device),
-                offsets=torch.tensor(g["offsets"][:], dtype=torch.long, device=device),
-                t0_ns=torch.tensor(g["t0_ns"][:], dtype=torch.float32, device=device),
-                pmt_id=torch.tensor(g["pmt_id"][:], dtype=torch.long, device=device),
-                tick_ns=tick_ns,
-                n_channels=n_channels,
-                attrs=attrs,
-            ))
+        # Waveform
+        adc = torch.tensor(g["adc"][:], dtype=torch.float32, device=device)
+        offsets = torch.tensor(g["offsets"][:], dtype=torch.long, device=device)
+        t0_ns = torch.tensor(g["t0_ns"][:], dtype=torch.float32, device=device)
+        pmt_id = torch.tensor(g["pmt_id"][:], dtype=torch.long, device=device)
+
+        attrs: dict = {"label": label_val, "pedestal": pedestal}
+        if "pe_counts" in g:
+            attrs["pe_counts"] = torch.tensor(g["pe_counts"][:], dtype=torch.long, device=device)
+
+        wf_result.append(SlicedWaveform(
+            adc=adc,
+            offsets=offsets,
+            t0_ns=t0_ns,
+            pmt_id=pmt_id,
+            tick_ns=tick_ns,
+            n_channels=n_channels,
+            attrs=attrs,
+        ))
 
         # TPC
         tpc_positions = torch.tensor(g["tpc_positions"][:], dtype=torch.float32, device=device)

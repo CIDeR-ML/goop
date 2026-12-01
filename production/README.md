@@ -328,7 +328,6 @@ One file type per batch, split by `events_per_file`:
         pe_index    (M,) uint32        adc sample index of each 1 ns bin holding this label's PEs
         pe_count    (M,) uint32        PEs in that bin (before the SER and its gain jitter)
         pe_counts   (C,) int32         this label's PE count per PMT channel
-        tpc_*                          the label's input segments (positions, photons, times, dE, PDG)
 ```
 
 `load_event_light` returns the combined waveform with `attrs["label_pe"] = {label: (pe_index, pe_count, pe_counts)}`.
@@ -459,7 +458,6 @@ A voxel size of 10 mm is around the maximum voxel size you can use before seeing
 
 If running into OOM issues when using the non-lazy LUT, switch to using Siren as the sampler (`--sampler siren`); set the voxelization to 10 mm (`--voxel-dx 10`), otherwise there will be a bottleneck due to the number of Siren evaluations scaling with the number of input segments.
 
-When `--voxel-dx > 0`, the simulator runs on the voxelized point cloud but the **TPC arrays saved to HDF5 (`tpc_positions`, `tpc_n_photons`, `tpc_t_step`, `tpc_pdg`, `tpc_de`, `tpc_labels` inside each `event_NNN/label_K/`) are at the original per-segment granularity** — voxelization is purely a simulator-input optimisation, not a truth-data reduction.
 
 ## Tests
 
