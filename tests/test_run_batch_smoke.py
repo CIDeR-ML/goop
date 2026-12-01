@@ -204,6 +204,8 @@ def test_main_subprocess_one_event(out_h5_path, tmp_path, sampler, min_free_mb):
     import h5py
     with h5py.File(opticals[0], "r") as f:
         assert f["config"].attrs["sampler_type"] == sampler
+        labels = [k for k in f["event_000"] if k.startswith("label_")]
+        assert labels and all("adc" in f["event_000"][k] for k in labels)  # one ADC waveform per label
     # Print sanity: the per-event timing row must include the t_vox column.
     assert "t_vox" in res.stdout
     assert "Average:" in res.stdout

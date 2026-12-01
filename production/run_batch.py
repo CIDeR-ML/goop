@@ -49,7 +49,7 @@ from goop.config import (
     resolve_digitization,
     sampler_config,
 )
-from goop.io import write_config_light, save_event_light_combined
+from goop.io import write_config_light, save_event_light
 from goop.utils import voxelize, throw_in_time_window
 
 
@@ -542,8 +542,6 @@ def main(argv=None):
         raise ValueError(f'--file-index-offset must be >= 0, got {file_index_offset}')
     if args.overwrite and args.skip_existing:
         raise ValueError('--overwrite and --skip-existing are mutually exclusive')
-    if should_align:
-        raise ValueError('--align rewrites the waveform chunks that the saved per-label PE indices point into')
 
     step_input = is_step_file(args.data)
     if step_input and label_key != 'volume':
@@ -727,12 +725,12 @@ def main(argv=None):
     if args.voxel_dx > 0:
         pos_vox, nph_vox, tns_vox, lbl_vox = voxelize_labeled(pos, nph, tns, lbl, args.voxel_dx)
         warmup_wfs = goop_sim.simulate(
-            pos_vox, nph_vox, tns_vox, labels=lbl_vox, stitched=True, subtract_t0=not use_time_window, combine_labels=True
+            pos_vox, nph_vox, tns_vox, labels=lbl_vox, stitched=True, subtract_t0=not use_time_window
         )
         del warmup_wfs, pos, pos_vox, nph, nph_vox, tns, tns_vox, lbl, lbl_vox, pdg, des
     else:
         warmup_wfs = goop_sim.simulate(
-            pos, nph, tns, labels=lbl, stitched=True, subtract_t0=not use_time_window, combine_labels=True
+            pos, nph, tns, labels=lbl, stitched=True, subtract_t0=not use_time_window
         )
         del warmup_wfs, pos, nph, tns, lbl, pdg, des
     gc.collect()
@@ -749,8 +747,8 @@ def main(argv=None):
         """Save a single event to HDF5. Thread-safe via file_lock."""
         event_key, waveforms_cpu, source_idx = item
         with file_lock:
-            save_event_light_combined(f, event_key, waveforms_cpu[0],
-                                      source_event_idx=source_idx, digitized=include_digitize)
+            save_event_light(f, event_key, waveforms_cpu,
+                             source_event_idx=source_idx, digitized=include_digitize)
 
     def save_worker(f, q):
         """Worker thread: pull items from queue, save to HDF5."""
@@ -775,8 +773,6 @@ def main(argv=None):
             pe = wf.attrs.get('pe_counts')
             if pe is not None and isinstance(pe, torch.Tensor):
                 wf.attrs['pe_counts'] = pe.cpu()
-            if 'label_pe' in wf.attrs:
-                wf.attrs['label_pe'] = {k: tuple(x.cpu() for x in v) for k, v in wf.attrs['label_pe'].items()}
         return waveforms
 
     # ---- Process events ----
@@ -904,15 +900,17 @@ def main(argv=None):
                             n_after = sim_pos.shape[0]
                         # Re-anchor t0 so t_goop_elapsed measures only goop_sim.simulate.
                         t0 = time.time()
-                        # one combined waveform; each label's PEs in attrs['label_pe']
-                        waveforms = [goop_sim.simulate(
+                        # one waveform per label (interaction, track, ...)
+                        waveforms = goop_sim.simulate(
                             sim_pos, sim_nph, sim_tns, labels=sim_labels,
-                            stitched=True, subtract_t0=not use_time_window, combine_labels=True)]
+                            stitched=True, subtract_t0=not use_time_window)
+                        if should_align:
+                            waveforms = [wf.align() for wf in waveforms]
 
                         t_goop_elapsed = time.time() - t0
 
                         # Collect stats before CPU transfer
-                        n_labels_evt = len(waveforms[0].attrs['label_pe'])
+                        n_labels_evt = len(waveforms)
                         total_pe = sum(
                             wvfm.attrs['pe_counts'].sum().item()
                             for wvfm in waveforms)
