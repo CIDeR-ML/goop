@@ -104,14 +104,15 @@ def _write_tpc_data(
     de=None,
     pdg=None,
 ) -> None:
-    group.create_dataset("tpc_positions", data=_to_numpy(positions).astype(np.float32), compression="gzip")
-    group.create_dataset("tpc_n_photons", data=_to_numpy(n_photons).astype(np.int32), compression="gzip")
-    group.create_dataset("tpc_t_step", data=_to_numpy(t_step).astype(np.float32), compression="gzip")
-    group.create_dataset("tpc_labels", data=np.array([label_val], dtype=np.int32), compression="gzip")
+    gz = dict(compression="gzip", shuffle=True)  # shuffle: a third smaller on doraemon segments
+    group.create_dataset("tpc_positions", data=_to_numpy(positions).astype(np.float32), **gz)
+    group.create_dataset("tpc_n_photons", data=_to_numpy(n_photons).astype(np.int32), **gz)
+    group.create_dataset("tpc_t_step", data=_to_numpy(t_step).astype(np.float32), **gz)
+    group.create_dataset("tpc_labels", data=np.array([label_val], dtype=np.int32), **gz)
     if de is not None:
-        group.create_dataset("tpc_de", data=_to_numpy(de).astype(np.float32), compression="gzip")
+        group.create_dataset("tpc_de", data=_to_numpy(de).astype(np.float32), **gz)
     if pdg is not None:
-        group.create_dataset("tpc_pdg", data=_to_numpy(pdg).astype(np.int32), compression="gzip")
+        group.create_dataset("tpc_pdg", data=_to_numpy(pdg).astype(np.int32), **gz)
 
 def save_event_light_w_tpc(
     f: h5py.File,
