@@ -158,10 +158,10 @@ def extract_goop_inputs(filled, cfg, label_key='interaction'):
         Which field to use as the per-deposit label for GOOP.
         One of 'volume', 'interaction', 'track', 'ancestor'.
 
-    Returns (pos_mm, n_photons, t_step_ns, labels) as JAX arrays,
-    plus total_segs count.
+    Returns (pos_mm, n_photons, t_step_ns, labels, pdgs, dEs) as numpy arrays,
+    plus total_segs count. Numpy, not jax.numpy: jax compiles each op anew for
+    every event's array sizes, which cost ~0.5 s per event.
     """
-    import jax.numpy as jnp
     field = LABEL_FIELDS[label_key]
     all_pos, all_nph, all_t, all_labels = [], [], [], []
     all_pdgs, all_des = [], []
@@ -169,11 +169,11 @@ def extract_goop_inputs(filled, cfg, label_key='interaction'):
     for v in range(cfg.n_volumes):
         vol = filled.volumes[v]
         vol_cfg = cfg.volumes[v]                      # ← config, has geometry
-        n = vol.n_actual
+        n = int(vol.n_actual)
         if n == 0:
             continue
         # shift the positions to the global coordinate system of the volume
-        pos = vol.positions_mm[:n]
+        pos = np.asarray(vol.positions_mm)[:n]
         x_anode_mm  = vol_cfg.x_anode_cm * 10.0
         drift_dir   = vol_cfg.drift_direction
         y_center_mm = vol_cfg.yz_center_cm[0] * 10.0
@@ -182,17 +182,17 @@ def extract_goop_inputs(filled, cfg, label_key='interaction'):
         x_global = x_anode_mm - drift_dir * pos[:, 0]
         y_global = pos[:, 1] + y_center_mm
         z_global = pos[:, 2] + z_center_mm
-        pos = jnp.stack([x_global, y_global, z_global], axis=1)
+        pos = np.stack([x_global, y_global, z_global], axis=1)
         total_segs += n
         all_pos.append(pos)
-        all_nph.append(jnp.ceil(vol.photons[:n]).astype(jnp.int32))
-        all_t.append(vol.t0_us[:n] * 1000.0)  # us -> ns
-        all_pdgs.append(vol.pdg[:n])
-        all_des.append(vol.de[:n])
+        all_nph.append(np.ceil(np.asarray(vol.photons)[:n]).astype(np.int32))
+        all_t.append(np.asarray(vol.t0_us)[:n] * 1000.0)  # us -> ns
+        all_pdgs.append(np.asarray(vol.pdg)[:n])
+        all_des.append(np.asarray(vol.de)[:n])
         if field is None:
-            all_labels.append(jnp.full((n,), v, dtype=jnp.int32))
+            all_labels.append(np.full((n,), v, dtype=np.int32))
         else:
-            raw = getattr(vol, field)[:n].astype(jnp.int32)
+            raw = np.asarray(getattr(vol, field))[:n].astype(np.int32)
             # Combine volume index into the ID so interactions with the same
             # local ID in different volumes don't collide:
             #   combined = 1_000_000 + 1000 * v + orig_id  (sentinel -1 kept)
@@ -201,12 +201,12 @@ def extract_goop_inputs(filled, cfg, label_key='interaction'):
             #all_labels.append(combined)
             all_labels.append(raw)
 
-    pos_mm = jnp.concatenate(all_pos)
-    n_photons = jnp.concatenate(all_nph)
-    t_step_ns = jnp.concatenate(all_t)
-    labels = jnp.concatenate(all_labels)
-    pdgs = jnp.concatenate(all_pdgs)
-    dEs = jnp.concatenate(all_des)
+    pos_mm = np.concatenate(all_pos)
+    n_photons = np.concatenate(all_nph)
+    t_step_ns = np.concatenate(all_t)
+    labels = np.concatenate(all_labels)
+    pdgs = np.concatenate(all_pdgs)
+    dEs = np.concatenate(all_des)
     return pos_mm, n_photons, t_step_ns, labels, pdgs, dEs, total_segs
 
 
@@ -265,6 +265,9 @@ def build_parser(defaults=None):
                              'override values from the file.')
     # I/O
     parser.add_argument('--data', default=defaults['data'], help='Input HDF5 file')
+    parser.add_argument('--step-photons', default=None,
+                        help='jaxtpc step file whose per-segment photons replace jaxtpc\'s light step '
+                             'on edep-sim input (events matched by dprod event_id)')
     parser.add_argument('--config', default=defaults['config'],
                         help='Detector geometry YAML')
     parser.add_argument('--dataset', default=defaults['dataset'],
@@ -630,6 +633,11 @@ def main(argv=None):
     print(f'  Time window:    {f"{time_window_ns} ns" if use_time_window else "disabled"}')
     print()
 
+    def to_cuda(inputs):
+        """GOOP inputs (numpy) -> CUDA tensors; the last item is the segment count."""
+        return tuple(None if x is None else torch.as_tensor(x, device='cuda')
+                     for x in inputs[:-1]) + (inputs[-1],)
+
     if step_input:
         with h5py.File(args.data, 'r') as f:
             n_volumes = int(f['entry_000000'].attrs.get('n_volumes', 2))
@@ -640,9 +648,10 @@ def main(argv=None):
 
         def light_inputs(loaded):
             """Step files already hold photons: just move the arrays to the GPU."""
-            return tuple(None if x is None else torch.as_tensor(x, device='cuda')
-                         for x in loaded[:-1]) + (loaded[-1],)
+            return to_cuda(loaded)
     else:
+        if args.step_photons:  # JAX then only wraps the loader's arrays; keep it off the GPU
+            os.environ.setdefault('JAX_PLATFORMS', 'cpu')
         import jax
         from tools.geometry import generate_detector
         from tools.simulation import DetectorSimulator
@@ -663,15 +672,38 @@ def main(argv=None):
         t_create = time.time() - t_create
         print(f'  jaxtpc creation:  {t_create:.1f}s')
 
+        step_entry = {}
+        if args.step_photons:
+            # The step file holds jaxtpc's photons per segment, in the loader's segment order.
+            import hdf5plugin  # noqa: F401  blosc filter of jaxtpc step files
+            print(f'  Photons from:   {args.step_photons}')
+            with h5py.File(args.step_photons, 'r') as f:
+                step_entry = {int(f[k].attrs['event_id']): k for k in f if k.startswith('entry_')}
+            with h5py.File(args.data, 'r') as f:
+                event_ids = f['dprod/events/event_id'][:]
+
         def prefetch_load(evt_idx):
             """Load event from HDF5 (CPU-only, no GPU work)."""
-            return load_event(args.data, cfg, event_idx=evt_idx)
+            deposits = load_event(args.data, cfg, event_idx=evt_idx)
+            if not step_entry:
+                return deposits
+            with h5py.File(args.step_photons, 'r') as f:
+                g = f[step_entry[int(event_ids[evt_idx])]]
+                return deposits, [g[f'volume_{v}/photons'][:] for v in range(n_volumes)]
 
-        def light_inputs(deposits):
-            """jaxtpc light generation (GPU, main thread) -> GOOP inputs."""
-            filled = jaxtpc_sim.process_event_light(deposits)
-            jax.block_until_ready(filled.volumes[0].charge)
-            return extract_goop_inputs(filled, cfg, label_key)
+        def light_inputs(loaded):
+            """jaxtpc light generation (GPU, main thread), or the step file's photons -> GOOP inputs."""
+            if not step_entry:
+                filled = jaxtpc_sim.process_event_light(loaded)
+                jax.block_until_ready(filled.volumes[0].charge)
+                return to_cuda(extract_goop_inputs(filled, cfg, label_key))
+            deposits, photons = loaded
+            for vol, ph in zip(deposits.volumes, photons):
+                if len(ph) != int(vol.n_actual):
+                    raise ValueError(f'step file has {len(ph)} segments where edep-sim has {int(vol.n_actual)}; '
+                                     'is it the same event and jaxtpc configuration?')
+            volumes = [vol._replace(photons=ph) for vol, ph in zip(deposits.volumes, photons)]
+            return to_cuda(extract_goop_inputs(deposits._replace(volumes=volumes), cfg, label_key))
 
     # ---- Create GOOP simulator ----
     t_goop = time.time()
