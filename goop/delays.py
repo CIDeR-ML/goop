@@ -106,7 +106,7 @@ class TTSDelay(DelaySamplerBase):
 
     fwhm_ns: float = 2.4 # 
     _transit_time_ns: float = 55.0
-    apply_transit_time: bool = True   # False: zero-mean jitter only, no transit-time shift
+    apply_transit_time: bool = False  # True adds the 55 ns PMT transit time; off by default, it only shifts every photon
 
     @property
     def sigma_ns(self) -> float:

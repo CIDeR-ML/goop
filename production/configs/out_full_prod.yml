@@ -57,7 +57,7 @@ delays:
     - type: TPBTriexponentialDelay
     - type: TTSDelay
       fwhm_ns: 2.4
-      apply_transit_time: true
+      apply_transit_time: false
 
 # Omit this key, or leave it empty, for no dark noise / aux photon sources.
 aux_photon_sources: []

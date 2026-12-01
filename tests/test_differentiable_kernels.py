@@ -400,7 +400,7 @@ class TestEndToEndEquivalence:
         delays = Delays([
             ScintillationBiexponentialDelay(),
             TPBExponentialDelay(),
-            TTSDelay(),
+            TTSDelay(apply_transit_time=True),  # TTSKernel keeps its 55 ns offset (causal axis)
         ])
         ser_kernel = ser()
         accum = torch.zeros(n_ch, hist_diff.shape[1] + ser_kernel.numel() - 1)

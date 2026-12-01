@@ -259,8 +259,9 @@ class TTSKernel(ConvolutionKernelBase):
     """Discretized Gaussian PMT transit-time-spread PDF.
 
     The kernel is a Gaussian centered at ``transit_time_ns`` with width
-    σ = fwhm_ns / 2.35482.  Default ``transit_time_ns=55.0`` matches the
-    default ``TTSDelay`` (which adds a 55 ns transit-time shift plus jitter).
+    σ = fwhm_ns / 2.35482.  Default ``transit_time_ns=55.0`` matches
+    ``TTSDelay(apply_transit_time=True)``; ``TTSDelay``'s default adds no transit time,
+    so differentiable output with this default sits 55 ns later than stochastic output.
 
     The kernel time axis is non-negative, so set ``transit_time_ns`` >= 4σ to
     avoid clipping the Gaussian's left tail (default 55 ns >> 4 × 1 ns is fine).

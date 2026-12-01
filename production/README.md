@@ -49,7 +49,7 @@ delays:
   chain:
     - {type: ScintillationBiexponentialDelay, singlet_fraction: 0.3, tau_singlet_ns: 6.0, tau_triplet_ns: 1300.0}
     - {type: TPBTriexponentialDelay}
-    - {type: TTSDelay, fwhm_ns: 2.4, apply_transit_time: true}
+    - {type: TTSDelay, fwhm_ns: 2.4, apply_transit_time: false}
 aux_photon_sources:
   - {type: DarkNoise, rate_hz: 2000.0}
 ```

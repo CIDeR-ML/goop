@@ -57,7 +57,7 @@ delays:
     - type: TPBTriexponentialDelay
     - type: TTSDelay
       fwhm_ns: 2.4
-      apply_transit_time: true
+      apply_transit_time: false
 
 # Add DarkNoise here when needed:
 # aux_photon_sources:
