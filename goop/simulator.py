@@ -346,15 +346,18 @@ class OpticalSimulator:
                     channels = torch.cat([channels, aux_ch])
 
         sw = self._simulate(times, channels)
+        chunk, offset = sw.attrs.pop("photon_chunk"), sw.attrs.pop("photon_offset")
         if not stitched:
             return self._finalize(sw.deslice(fill=deslice_fill), add_baseline_noise)
         sw = self._finalize(sw, add_baseline_noise)
         if labels is not None:  # combine_labels: each label's PEs (aux sources excluded) on sw's grid
-            idx = sw.sample_index(times[:n_signal], channels[:n_signal])
+            # the output sample each PE's charge went to; chunk order survives convolve and downsample
+            chunk, offset = chunk[:n_signal], offset[:n_signal]
+            idx = sw.offsets[chunk.clamp(min=0)] + offset // cfg.oversample
             sw.attrs["label_pe"] = {}
             for lbl in unique_labels_to_simulate.tolist():
                 m = photon_labels == lbl
-                index, count = torch.unique(idx[m & (idx >= 0)], return_counts=True)
+                index, count = torch.unique(idx[m & (chunk >= 0)], return_counts=True)
                 pe_counts = torch.bincount(channels[:n_signal][m], minlength=cfg.n_channels)
                 sw.attrs["label_pe"][lbl] = (index, count, pe_counts)
         return sw
