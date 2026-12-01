@@ -84,22 +84,18 @@ sbatch --array=0-999 \
 
 ```
 /config/                attrs: run settings (tick_ns, gain, n_bits, label_key, ...)
-/event_{NNN}/                one waveform for all simulated labels
+/event_{NNN}/label_{id}/      one waveform per label (interaction, track, ...), with its own dark and baseline noise
     adc        (N,)   uint16 if digitized, else float32
     offsets    (K+1,) int64     chunk k = adc[offsets[k]:offsets[k+1]]
     t0_ns      (K,)   float32   chunk start time
     pmt_id     (K,)   int32     chunk PMT channel
-    pe_counts  (C,)   int32     PE per PMT (all labels, plus dark noise)
-    label_{id}/
-        pe_index   (M,) uint32  adc sample of each 1 ns bin holding this label's PEs
-        pe_count   (M,) uint32  PEs in that bin (before the SER and its gain jitter)
-        pe_counts  (C,) int32   this label's PE per PMT
+    pe_counts  (C,)   int32     PE per PMT
 ```
 
 ```python
 from production.load import get_file_path, load_event
 
 path = get_file_path('output/', 'myrun', file_index=0)
-waveforms = load_event(path, event_idx=0, device='cpu')   # [SlicedWaveform], attrs['label_pe'] per label
+waveforms = load_event(path, event_idx=0, device='cpu')   # list[SlicedWaveform], one per label
 dense = waveforms[0].deslice()                             # (n_channels, n_bins)
 ```
