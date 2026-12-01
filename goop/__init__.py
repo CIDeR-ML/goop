@@ -33,14 +33,17 @@ from .kernels import (
     create_default_response,
 )
 from .noise import DarkNoise
+from . import sites
 from .sampler import (
     ChromaTOFSampler,
     DifferentiableTOFSampler,
     PCATOFSampler,
+    QuantileTOFSampler,
     SirenTOFSampler,
     TOFSampler,
     create_chroma_tof_sampler,
     create_default_tof_sampler,
+    create_quantile_tof_sampler,
     create_siren_tof_sampler,
 )
 from .simulator import OpticalSimConfig, OpticalSimulator
@@ -79,6 +82,9 @@ __all__ = [
     "PCATOFSampler",
     "TOFSampler",
     "SirenTOFSampler",
+    "QuantileTOFSampler",
+    "create_quantile_tof_sampler",
+    "sites",
     "ChromaTOFSampler",
     "create_chroma_tof_sampler",
     "create_default_tof_sampler",

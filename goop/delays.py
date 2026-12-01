@@ -104,11 +104,9 @@ class TTSDelay(DelaySamplerBase):
     Source: https://link.springer.com/article/10.1140/epjc/s10052-024-13306-3
     """
 
-    fwhm_ns: float = 2.4 #
+    fwhm_ns: float = 2.4 # 
     _transit_time_ns: float = 55.0
-    # Inverted: True gives a 0 ns mean, False the 55 ns transit time. It only shifts
-    # every photon by the same constant, so production (True) is kept as it is.
-    apply_transit_time: bool = False
+    apply_transit_time: bool = True   # False: zero-mean jitter only, no transit-time shift
 
     @property
     def sigma_ns(self) -> float:
@@ -121,7 +119,7 @@ class TTSDelay(DelaySamplerBase):
     @torch.no_grad()
     def __call__(self, n_photons: int, device: torch.device) -> torch.Tensor:
         return torch.normal(
-            mean=(0.0 if self.apply_transit_time else self._transit_time_ns),
+            mean=(self._transit_time_ns if self.apply_transit_time else 0.0),
             std=self.sigma_ns,
             size=(n_photons,),
             device=device,

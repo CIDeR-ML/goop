@@ -32,7 +32,7 @@ from goop import (
     create_default_response,
 )
 from goop.delays import Delays, TPBTriexponentialDelay
-from goop.kernels import _exp_pdf_bin, _gauss_pdf_bin
+from goop.kernels import _exp_G, _gauss_G, _tent_bins
 
 DEVICE = torch.device("cpu")
 
@@ -43,9 +43,9 @@ DEVICE = torch.device("cpu")
 
 
 def _kernel_moments(kernel: torch.Tensor, tick_ns: float):
-    """Mean and standard deviation of a discrete PDF kernel using bin midpoints."""
+    """Mean and standard deviation of a discrete PDF kernel; kernel[n] is a shift of n bins."""
     n = torch.arange(kernel.numel(), dtype=torch.float64)
-    t = (n + 0.5) * tick_ns
+    t = n * tick_ns
     k = kernel.double()
     total = k.sum()
     mean = (k * t).sum() / total
@@ -54,8 +54,10 @@ def _kernel_moments(kernel: torch.Tensor, tick_ns: float):
 
 
 def _sample_histogram(samples: torch.Tensor, tick_ns: float, n_bins: int) -> torch.Tensor:
-    """Build a normalized histogram of `samples` on [0, n_bins*tick_ns)."""
-    bins = (samples / tick_ns).long().clamp(0, n_bins - 1)
+    """Normalized histogram of the bin shift floor((u + d)/tick) for delays `samples` = d and a photon
+    time u uniform in its bin -- what the stochastic pipeline does to a photon the kernel convolves."""
+    u = torch.rand_like(samples) * tick_ns
+    bins = ((u + samples) / tick_ns).floor().long().clamp(0, n_bins - 1)
     h = torch.zeros(n_bins, dtype=torch.float64)
     h.scatter_add_(0, bins.long(), torch.ones_like(samples, dtype=torch.float64))
     return h / samples.numel()
@@ -69,22 +71,20 @@ def _sample_histogram(samples: torch.Tensor, tick_ns: float, n_bins: int) -> tor
 class TestPdfBinHelpers:
     def test_exp_bin_normalizes(self):
         # tau=20 ns, range out to 10*tau so truncation loss e^{-10} ≈ 4.5e-5
-        tick = 0.5
-        n = torch.arange(0, 400, dtype=torch.float32)
-        a = n * tick
-        b = (n + 1) * tick
-        k = _exp_pdf_bin(20.0, a, b)
+        k = _tent_bins(_exp_G(20.0), 400, 0.5, DEVICE)
         assert abs(k.sum().item() - 1.0) < 1e-3
 
     def test_gauss_bin_normalizes_centered(self):
-        tick = 0.1
-        sigma = 2.0
-        mu = 20.0
-        n = torch.arange(0, 400, dtype=torch.float32)
-        a = n * tick
-        b = (n + 1) * tick
-        k = _gauss_pdf_bin(mu, sigma, a, b)
+        k = _tent_bins(_gauss_G(20.0, 2.0), 400, 0.1, DEVICE)
         assert abs(k.sum().item() - 1.0) < 1e-6
+
+    @pytest.mark.parametrize("tick", [1.0, 0.1])
+    def test_tent_mean_is_the_delay_mean(self, tick):
+        # the box (bin-integral) kernel was half a bin early; the tent kernel's mean shift is E[d]
+        for G, mean in ((_exp_G(20.0), 20.0), (_gauss_G(55.0, 1.02), 55.0)):
+            k = _tent_bins(G, int(400 / tick), tick, DEVICE).double()
+            m = float((torch.arange(k.numel(), dtype=torch.float64) * tick * k).sum() / k.sum())
+            assert abs(m - mean) < 1e-3 * mean
 
 
 # ---------------------------------------------------------------------------
@@ -128,7 +128,8 @@ class TestKernelMoments:
         # Analytical: mean = p·τ_s + (1-p)·τ_t
         p, ts, tt = ker.singlet_fraction, ker.tau_singlet_ns, ker.tau_triplet_ns
         expected_mean = p * ts + (1 - p) * tt
-        expected_var = p * 2 * ts ** 2 + (1 - p) * 2 * tt ** 2 - expected_mean ** 2
+        # + tick^2/6: the bin shift adds a uniform-difference spread (the tent)
+        expected_var = p * 2 * ts ** 2 + (1 - p) * 2 * tt ** 2 - expected_mean ** 2 + ker.tick_ns ** 2 / 6
         assert abs(mean - expected_mean) / expected_mean < 0.01
         assert abs(std - math.sqrt(expected_var)) / math.sqrt(expected_var) < 0.01
 
@@ -136,8 +137,8 @@ class TestKernelMoments:
         ker = TPBExponentialKernel(device=DEVICE)
         mean, std = _kernel_moments(ker(), ker.tick_ns)
         # Analytical: mean = τ, std = τ
-        assert abs(mean - ker.tau_ns) / ker.tau_ns < 0.05
-        assert abs(std - ker.tau_ns) / ker.tau_ns < 0.05
+        assert abs(mean - ker.tau_ns) / ker.tau_ns < 1e-3
+        assert abs(std - math.sqrt(ker.tau_ns ** 2 + ker.tick_ns ** 2 / 6)) / ker.tau_ns < 0.01
 
     def test_tpb_triexp_mean(self):
         ker = TPBTriexponentialKernel(device=DEVICE)
@@ -151,8 +152,8 @@ class TestKernelMoments:
     def test_tts_mean_var(self):
         ker = TTSKernel(device=DEVICE)
         mean, std = _kernel_moments(ker(), ker.tick_ns)
-        assert abs(mean - ker.transit_time_ns) < 0.5  # within ~0.5 ns
-        assert abs(std - ker.sigma_ns) / ker.sigma_ns < 0.05
+        assert abs(mean - ker.transit_time_ns) < 1e-3
+        assert abs(std - math.sqrt(ker.sigma_ns ** 2 + ker.tick_ns ** 2 / 6)) / ker.sigma_ns < 1e-3
 
 
 # ---------------------------------------------------------------------------
@@ -202,7 +203,7 @@ class TestSamplerEquivalence:
     def test_tts(self):
         torch.manual_seed(3)
         ker = TTSKernel(fwhm_ns=2.4, transit_time_ns=55.0, device=DEVICE)
-        sampler = TTSDelay(fwhm_ns=2.4, _transit_time_ns=55.0, apply_transit_time=False)
+        sampler = TTSDelay(fwhm_ns=2.4, _transit_time_ns=55.0, apply_transit_time=True)
         samples = sampler(self.N, DEVICE)
         self._compare(ker(), samples, ker.tick_ns, l1_tol=0.05)
 

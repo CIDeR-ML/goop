@@ -324,15 +324,17 @@ def build_parser(defaults=None):
                         default=defaults['response_chunk_size'],
                         help='jaxtpc response chunk size (default: 50000)')
     # Sampler
-    parser.add_argument('--sampler', choices=['lut', 'siren', 'chroma'],
+    parser.add_argument('--sampler', choices=['lut', 'quantile_lut', 'siren', 'chroma'],
                         default=defaults['sampler'],
-                        help='TOF sampler backend: lut (voxel LUT, eager), '
+                        help='TOF sampler backend: lut (PCA voxel LUT, eager), '
+                             'quantile_lut (quantile-native voxel LUT, read lazily from the file), '
                              'siren (SIREN neural network) or chroma (every '
                              'photon propagated by TriChroma); default: lut')
     parser.add_argument('--pca-lut-path', '--plib-path',
                         default=defaults['pca_lut_path'],
-                        help='PCA photon-library HDF5 path used by the LUT '
-                             'sampler, and as the PCA basis for the SIREN sampler')
+                        help='photon-library HDF5 for the selected sampler: the PCA '
+                             'library for lut, the quantile library for quantile_lut '
+                             'and siren (leave unset for those: goop.sites default)')
     parser.add_argument('--pmt-qe', type=float, default=defaults.get('pmt_qe'),
                         help='Sampler PMT quantum efficiency passed to the TOF sampler')
     parser.add_argument('--lut-n-simulated', type=float,
