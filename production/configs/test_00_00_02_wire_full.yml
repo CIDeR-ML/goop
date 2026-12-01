@@ -21,7 +21,7 @@ detector:
   response_chunk_size: 9000
 
 output:
-  dataset: test_00_00_02_pixel
+  dataset: test_00_00_02_wire
   outdir: /sdf/data/neutrino/doraemon/optical_test_00_00_02/
   file_index_offset: 0
   overwrite: false

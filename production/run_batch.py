@@ -418,6 +418,7 @@ CLI_OVERRIDE_SPECS = [
     ('baseline_noise_std', 'baseline_noise_std', ['--baseline-noise-std']),
     ('ser_jitter_std', 'ser_jitter_std', ['--ser-jitter-std']),
     ('time_window_ns', 'time_window_ns', ['--time-window-ns']),
+    ('voxel_dx', 'voxel_dx', ['--voxel-dx']),
     ('tick_ns', 'tick_ns', ['--tick-ns']),
     ('oversample', 'oversample', ['--oversample']),
     ('total_pad', 'total_pad', ['--total-pad']),
@@ -670,6 +671,8 @@ def main(argv=None):
             print(f'  Photons from:   {args.step_photons}')
             with h5py.File(args.step_photons, 'r') as f:
                 step_entry = {int(f[k].attrs['event_id']): k for k in f if k.startswith('entry_')}
+            if not step_entry:
+                raise ValueError(f'{args.step_photons} has no entry_* groups')
             with h5py.File(args.data, 'r') as f:
                 event_ids = f['dprod/events/event_id'][:]
 
@@ -680,7 +683,9 @@ def main(argv=None):
                 return deposits
             with h5py.File(args.step_photons, 'r') as f:
                 g = f[step_entry[int(event_ids[evt_idx])]]
-                return deposits, [g[f'volume_{v}/photons'][:] for v in range(n_volumes)]
+                # jaxtpc writes no datasets for a volume without deposits
+                return deposits, [g[f'volume_{v}/photons'][:] if 'photons' in g[f'volume_{v}']
+                                  else np.zeros(0, np.float32) for v in range(n_volumes)]
 
         def light_inputs(loaded):
             """jaxtpc light generation (GPU, main thread), or the step file's photons -> GOOP inputs."""
@@ -736,6 +741,7 @@ def main(argv=None):
     # ---- Save helpers ----
     num_workers = args.workers
     file_lock = threading.Lock()
+    save_errors = []  # raised by the main thread; a worker that died would hang save_queue.join()
 
     def save_one_event(f, item):
         """Save a single event to HDF5. Thread-safe via file_lock."""
@@ -748,10 +754,14 @@ def main(argv=None):
         """Worker thread: pull items from queue, save to HDF5."""
         while True:
             item = q.get()
-            if item is None:
-                break
-            save_one_event(f, item)
-            q.task_done()
+            try:
+                if item is None:
+                    break
+                save_one_event(f, item)
+            except Exception as exc:
+                save_errors.append(exc)
+            finally:
+                q.task_done()
 
     def waveforms_to_cpu(waveforms):
         """Transfer all waveform tensors to CPU, freeing GPU memory."""
@@ -913,6 +923,8 @@ def main(argv=None):
                         item = (event_key, waveforms_cpu, evt_idx)
 
                         if num_workers > 0:
+                            if save_errors:
+                                raise save_errors[0]
                             save_queue.put(item)
                         else:
                             save_one_event(f, item)
@@ -939,6 +951,8 @@ def main(argv=None):
                 # Wait for workers to finish
                 if num_workers > 0:
                     save_queue.join()
+                    if save_errors:
+                        raise save_errors[0]
                     for _ in range(num_workers):
                         save_queue.put(None)
                     for t in workers:

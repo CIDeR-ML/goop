@@ -104,8 +104,10 @@ class TTSDelay(DelaySamplerBase):
     Source: https://link.springer.com/article/10.1140/epjc/s10052-024-13306-3
     """
 
-    fwhm_ns: float = 2.4 # 
+    fwhm_ns: float = 2.4 #
     _transit_time_ns: float = 55.0
+    # Inverted: True gives a 0 ns mean, False the 55 ns transit time. It only shifts
+    # every photon by the same constant, so production (True) is kept as it is.
     apply_transit_time: bool = False
 
     @property
