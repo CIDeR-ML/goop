@@ -131,12 +131,14 @@ def test_production_presets_load():
         "production/configs/out_full_prod.yml",
         "production/configs/out_full_prod_pixel.yml",
         "production/configs/test_00_00_02_pixel_full.yml",
+        "production/configs/doraemon_wire.yml",
+        "production/configs/doraemon_pixel.yml",
     ]:
         cfg = normalize_run_config(
             yaml.safe_load((REPO_ROOT / rel).read_text()),
             rel,
         )
-        assert sampler_config(cfg)["type"] in {"lut", "siren"}
+        assert sampler_config(cfg)["type"] in {"lut", "siren", "chroma"}
         if rel.endswith("_pixel.yml"):
             assert cfg["detector"]["config"] == "jaxtpc/config/cubic_pixel_config.yaml"
         if rel.endswith("pixel_full.yml"):

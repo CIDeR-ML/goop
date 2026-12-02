@@ -1,0 +1,60 @@
+# GOOP optical simulation of a doraemon production, pixel readout: TriChroma photon
+# transport, one ADC waveform per interaction, every interaction, no time window.
+# Format-3 input (the dprod goop_pixel stage):
+#   python3 production/run_batch.py --run-config production/configs/doraemon_pixel.yml \
+#       --data edepsim_jNNNNNN-NNNNNN_step.h5 sim_pixel_step_deposit_....h5 --outdir out/
+# --data, --outdir, --dataset, --seed and --file-index-offset come from the command line.
+
+run:
+  events: null
+  events_per_file: 200        # one output file per edep-sim job
+  label_key: interaction
+  label_dist: All
+  seed: 42
+  align: false
+
+# Used only for edep-sim input (jaxtpc's loader); format-3 input ignores it.
+# Point detector.config at the production's JAXTPC checkout for that path.
+detector:
+  config: jaxtpc/config/cubic_pixel_config.yaml
+  total_pad: 450000
+  response_chunk_size: 1000
+
+output:
+  dataset: doraemon_pixel
+  outdir: .
+  workers: 2
+
+digitization:
+  enabled: true
+  n_bits: 15
+  pedestal: null
+  max_pe_per_pmt: 32768  # gain 1.0: 25 ADC counts per PE, SBND's fraction of full scale
+
+optical:
+  device: cuda
+  tick_ns: 1.0
+  oversample: 10
+  voxel_dx: 10.0
+  time_window_ns: null
+  ser_jitter_std: 0.1
+  baseline_noise_std: 0.0
+  kernel_duration_ns: 10000
+
+sampler:
+  type: chroma
+  detector_config: detector_config_pixel
+
+delays:
+  enabled: true
+  chain:
+    - type: ScintillationBiexponentialDelay
+      singlet_fraction: 0.3
+      tau_singlet_ns: 6.0
+      tau_triplet_ns: 1300.0
+    - type: TPBTriexponentialDelay
+    - type: TTSDelay
+      fwhm_ns: 2.4
+      apply_transit_time: false
+
+aux_photon_sources: []   # no dark noise

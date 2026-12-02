@@ -54,7 +54,9 @@ aux_photon_sources:
 ```
 
 Presets live in `production/configs/`; `portable_template.yml` has `/path/to/...` placeholders
-to fill in or override on the command line.
+to fill in or override on the command line. `doraemon_wire.yml` and `doraemon_pixel.yml` simulate a
+doraemon production (TriChroma, every interaction, one file per edep-sim job); this is what the dprod
+`goop_wire`/`goop_pixel` stages run.
 
 ## Samplers
 
@@ -83,7 +85,7 @@ sbatch --array=0-999 \
 
 ```
 /config/                attrs: run settings (tick_ns, gain, n_bits, label_key, ...)
-/event_{NNN}/label_{id}/      one waveform per label (interaction, track, ...), with its own dark and baseline noise
+/event_{NNN}/label_{id}/      one waveform per label (interaction, track, ...); dark and baseline noise, when configured, are added per label
     adc        (N,)   uint16 if digitized, else float32
     offsets    (K+1,) int64     chunk k = adc[offsets[k]:offsets[k+1]]
     t0_ns      (K,)   float32   chunk start time
