@@ -175,7 +175,9 @@ def main(argv: list[str] | None = None) -> int:
     sampler = config.get("sampler", {})
 
     asset_required = not args.skip_assets
-    _check_path("run.data", run.get("data"), failures, required=asset_required)
+    data = run.get("data")
+    for path in data if isinstance(data, list) else [data]:  # a format-3 run names two files
+        _check_path("run.data", path, failures, required=asset_required)
     _check_path("detector.config", detector.get("config"), failures, required=True)
     if sampler.get("type") != "chroma":
         _check_path("sampler.plib_path", sampler.get("plib_path"), failures, required=asset_required)

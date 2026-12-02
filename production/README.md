@@ -22,13 +22,12 @@ python production/run_batch.py --run-config production/configs/portable_template
 | Flag | Default | Meaning |
 |---|---|---|
 | `--run-config` | unset | YAML run config; CLI flags override it |
-| `--data` | `out.h5` | edep-sim file, or a jaxtpc step file (`sim_*_step_*.h5`, needs `--label-key volume`) |
+| `--data` | `out.h5` | input file(s), recognized by content: an edep-sim file, optionally with a format-2 jaxtpc step file of the same events whose per-segment photons replace jaxtpc's light step; or a format-3 edep-sim `*_step.h5` with its JAXTPC `step_deposit` file (interactions from the `*_mctruth.h5` next to it; no jaxtpc needed) |
 | `--outdir`, `--dataset` | `.`, `sim` | output directory and file-name prefix |
 | `--start-event`, `--events`, `--events-per-file` | 0, all, 1000 | which events, and how many per output file |
 | `--label-key` | `interaction` | one waveform per `interaction`, `track`, `ancestor` or `volume` |
 | `--sampler` | `lut` | `lut`, `quantile_lut`, `siren` or `chroma` (see below) |
 | `--plib-path` | b05 PCA library (`goop.sites`) | photon library for `lut`; leave unset for `quantile_lut` / `siren` |
-| `--step-photons` | unset | jaxtpc step file whose per-segment photons replace rerunning jaxtpc's light step (edep-sim input) |
 | `--voxel-dx` | 0 (off) | merge segments into cubic voxels of this size (mm) before simulating |
 | `--skip-existing`, `--overwrite` | off | resume a partial run / replace finished files |
 | `--deterministic` | off | bitwise-reproducible output (slower) |
