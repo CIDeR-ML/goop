@@ -58,7 +58,7 @@ def test_imports():
     # parse argv or hit GPU. We just need to know it imports cleanly.
     spec.loader.exec_module(module)
     # Spot-checks: helpers production callers depend on must be present.
-    assert hasattr(module, "extract_goop_inputs")
+    assert hasattr(module, "open_source")
     assert hasattr(module, "voxelize_labeled")
     assert hasattr(module, "main")
     # Distribution sentinels imported by the script must resolve.
@@ -211,34 +211,44 @@ def test_main_subprocess_one_event(out_h5_path, tmp_path, sampler, min_free_mb):
     assert "Average:" in res.stdout
 
 
-def test_load_step_event(tmp_path):
-    """A jaxtpc step file decodes to global mm, ceil'd photons, ns times and volume labels."""
+def test_format3_source(tmp_path):
+    """Format 3, recognized by content: steps from the edep-sim step file, photons from
+    step_deposit's row deltas, interactions through mctruth (track -> ancestor primary
+    -> interaction), and the dprod ids of each event."""
     import h5py
     import numpy as np
+    from production.inputs import open_source
 
-    spec = importlib.util.spec_from_file_location("run_batch_smoke_mod", str(RUN_BATCH))
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    step, mctruth, deposit = tmp_path / "e_step.h5", tmp_path / "e_mctruth.h5", tmp_path / "deposit.h5"
+    with h5py.File(step, "w") as f:
+        f.create_group("schema").attrs["role"] = "step"
+        g = f.create_group("entry_000000")
+        g.attrs.update(job_id=3, job_event=0, event_id=600)
+        g["positions"] = np.arange(12, dtype=np.float32).reshape(4, 3)
+        g["t"] = np.array([10, 20, 30, 40], dtype=np.float32)
+        g["de"] = np.ones(4, dtype=np.float32)
+        g["track_id"] = np.array([0, 1, 2, 2], dtype=np.int32)  # rows of the particle table
+    with h5py.File(mctruth, "w") as f:
+        g = f.create_group("entry_000000")
+        g["particle"] = np.array([(0, 0), (1, 1), (2, 1)], dtype=[("track_id", "i4"), ("ancestor_track_id", "i4")])
+        g["primary"] = np.array([(0, 7), (1, 9)], dtype=[("track_id", "i4"), ("interaction_id", "i4")])
+    with h5py.File(deposit, "w") as f:
+        f.create_group("config").attrs.update(role="step_deposit", n_volumes=2)
+        e = f.create_group("entry_000005")
+        e.attrs["event_id"] = 600
+        e.create_group("volume_0")  # no deposits
+        v = e.create_group("volume_1")
+        v["step_index"] = np.array([1, 2], dtype=np.uint32)  # rows 1 and 3
+        v["photons"] = np.array([2.5, 4.0], dtype=np.float32)
 
-    path = tmp_path / "step.h5"
-    with h5py.File(path, "w") as f:
-        evt = f.create_group("entry_000000")
-        evt.attrs["n_volumes"] = 2
-        empty = evt.create_group("volume_0")
-        empty.attrs["n_actual"] = 0
-        vg = evt.create_group("volume_1")
-        vg.attrs.update(n_actual=2, pos_step_mm=0.3,
-                        pos_origin_x=10.0, pos_origin_y=-20.0, pos_origin_z=5.0)
-        vg["positions"] = np.array([[0, 0, 0], [10, 20, 30]], dtype=np.uint16)
-        vg["photons"] = np.array([1.2, 3.0], dtype=np.float32)
-        vg["t0_us"] = np.array([0.5, 2.0], dtype=np.float16)
-        vg["de"] = np.array([0.1, 0.2], dtype=np.float16)
-
-    assert module.is_step_file(str(path))
-    assert module.get_num_events(str(path)) == 1
-    pos, nph, tns, lbl, pdg, de, n = module.load_step_event(str(path), 0)
-    np.testing.assert_allclose(pos, [[10, -20, 5], [13, -14, 14]], atol=1e-5)
-    np.testing.assert_array_equal(nph, [2, 3])
-    np.testing.assert_allclose(tns, [500.0, 2000.0])
-    np.testing.assert_array_equal(lbl, [1, 1])
-    assert pdg is None and n == 2 and de.shape == (2,)
+    src = open_source([str(deposit), str(step)], "interaction")
+    assert src.n_events == 1 and src.n_volumes == 2 and src.path == str(step)
+    assert src.event_table.tolist() == [(3, 0, 600)]
+    pos, nph, tns, lbl, pdg, de, n = src.light(src.load(0))
+    np.testing.assert_array_equal(pos, [[3, 4, 5], [9, 10, 11]])
+    np.testing.assert_array_equal(nph, [3, 4])
+    np.testing.assert_array_equal(tns, [20, 40])
+    np.testing.assert_array_equal(lbl, [9, 9])
+    assert pdg is None and n == 2
+    np.testing.assert_array_equal(open_source([str(step), str(deposit)], "volume").load(0)[3], [1, 1])
+    np.testing.assert_array_equal(open_source([str(step), str(deposit)], "track").load(0)[3], [1, 2])
