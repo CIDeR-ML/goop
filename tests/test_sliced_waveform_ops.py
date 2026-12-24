@@ -118,3 +118,40 @@ def test_from_photons_never_makes_empty_chunks():
     channels = torch.randint(0, 16, (4000,), generator=g)
     sw = SlicedWaveform.from_photons(times, channels, 0.1, 16, kernel_extent_ns=10000.0, t0_snap_ns=1.0)
     assert int(torch.diff(sw.offsets).min()) > 0
+
+
+def test_gather_rows_pads_to_n_rows():
+    from goop.waveform_utils import _gather_rows
+    data = torch.arange(10.0)
+    out = _gather_rows(data, [0, 6], [3, 4], 5, n_rows=4)
+    assert out.shape == (4, 5)
+    assert out[0].tolist() == [0, 1, 2, 0, 0] and out[1].tolist() == [6, 7, 8, 9, 0]
+    assert not out[2:].any()
+    assert torch.equal(_gather_rows(data, [0, 6], [3, 4], 5), out[:2])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="cuFFT plan cache is CUDA-only")
+def test_convolve_plan_cache_does_not_grow_with_chunk_count(monkeypatch):
+    """Waveforms with any number of chunks reuse a few cuFFT plans per FFT size.
+
+    The batch row count used to follow the event's chunk count, so every event added plans
+    to torch's cuFFT plan cache until a production job ran out of GPU memory making one
+    (CUFFT_INTERNAL_ERROR in convolve).
+    """
+    import goop.waveform as waveform
+    rows_per_batch = 16
+    monkeypatch.setattr(waveform, "_BATCH_ELEMENTS", rows_per_batch * 1024)  # several batches
+    cache = torch.backends.cuda.cufft_plan_cache
+    cache.clear()
+    kernel = torch.exp(-torch.arange(600, device="cuda") / 80.0)
+    waveforms, outputs = [], []
+    for n_chunks in range(1, 41):
+        lengths = [(37 * k) % 400 + 1 for k in range(n_chunks)]  # n_fft 1024 for every chunk
+        waveforms.append(_sliced("cuda", lengths, list(range(n_chunks)), [0.0] * n_chunks, n_channels=n_chunks))
+        outputs.append(waveforms[-1].convolve(kernel, gain=-45.0))
+    # r2c and c2r per batch shape (1, 2, 4, 8, 16 rows), and the kernel's r2c
+    assert cache.size <= 2 * (int(math.log2(rows_per_batch)) + 1) + 1
+    for sw, out in zip(waveforms, outputs):
+        adc, offsets = _reference_convolve(sw, kernel, -45.0)
+        assert out.offsets.tolist() == offsets
+        assert torch.equal(out.adc, adc)

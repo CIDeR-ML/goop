@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import math
 import torch
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 
 def _next_fft_size(n: int) -> int:
@@ -10,9 +10,13 @@ def _next_fft_size(n: int) -> int:
     return 1 << math.ceil(math.log2(max(n, 1)))
 
 
-def _gather_rows(data: torch.Tensor, starts: List[int], lengths: List[int], width: int) -> torch.Tensor:
-    """``(len(starts), width)`` rows: row i is ``data[starts[i]:starts[i] + lengths[i]]``, zero-padded."""
-    out = torch.zeros(len(starts), width, device=data.device, dtype=data.dtype)
+def _gather_rows(data: torch.Tensor, starts: List[int], lengths: List[int], width: int,
+                 n_rows: Optional[int] = None) -> torch.Tensor:
+    """``(n_rows, width)`` rows: row i is ``data[starts[i]:starts[i] + lengths[i]]``, zero-padded.
+
+    ``n_rows`` defaults to ``len(starts)``; rows past ``len(starts)`` are all zero.
+    """
+    out = torch.zeros(len(starts) if n_rows is None else n_rows, width, device=data.device, dtype=data.dtype)
     total = sum(lengths)
     if total:
         lens = torch.tensor(lengths, device=data.device)

@@ -501,13 +501,23 @@ class SlicedWaveform:
         lengths = [b - a for a, b in zip(starts[:-1], starts[1:])]
         out_lens = [n + (conv_ticks - 1 if last else 0) for n, last in zip(lengths, is_last_cpu)]
         n_ffts = [_next_fft_size(n + conv_ticks - 1) for n in lengths]
+        # On CUDA a batch has a power-of-two number of rows (a short batch is
+        # padded with zero rows), so there are at most log2(rows_per_batch) + 1
+        # batch shapes per FFT size. torch caches a cuFFT plan per shape (up to
+        # 4096 per device) and each plan holds device memory: with a batch row
+        # count that followed the chunk count, every event added plans until,
+        # with torch's caching allocator holding the rest of the GPU, making
+        # one failed (CUFFT_INTERNAL_ERROR). The zero rows are separate
+        # transforms: each chunk's result is bit for bit the same.
         for n_fft in sorted(set(n_ffts)):
             k_fft = torch.fft.rfft(kernel, n=n_fft)
             same = [k for k in range(n_chunks) if n_ffts[k] == n_fft]
             rows_per_batch = max(1, _BATCH_ELEMENTS // n_fft)
             for b in range(0, len(same), rows_per_batch):
                 batch = same[b:b + rows_per_batch]
-                padded = _gather_rows(self.adc, [starts[k] for k in batch], [lengths[k] for k in batch], n_fft)
+                n_rows = min(rows_per_batch, _next_fft_size(len(batch))) if self.adc.is_cuda else None
+                padded = _gather_rows(self.adc, [starts[k] for k in batch], [lengths[k] for k in batch], n_fft,
+                                      n_rows=n_rows)
                 result = gain * torch.fft.irfft(torch.fft.rfft(padded) * k_fft, n=n_fft)
                 for row, k in enumerate(batch):
                     new_pieces[k] = result[row, :out_lens[k]]
