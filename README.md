@@ -71,6 +71,10 @@ sw = OpticalSimulator(config).simulate(pos, n_photons, t_step, stochastic=False)
 sw.adc.pow(2).sum().backward()
 ```
 
+## The same light in CUDA: `goop_cuda`
+
+[`goop_cuda/`](goop_cuda/README.md) traces every photon like the `chroma` sampler and makes the same digitized waveforms per interaction, in 0.05 to 0.09 s per event on an A100 instead of 1.1 to 1.2 s. Options: optics by wavelength, Cherenkov light, argon-39, dark counts. It writes compressed files of its own format. No photon library, no gradients. Whole productions: [`production/cuda/README.md`](production/cuda/README.md).
+
 ## Photon-timing samplers
 
 | Factory | What it reads | `--sampler` |
@@ -93,4 +97,6 @@ Full walkthrough: [`notebooks/minimal_example.ipynb`](notebooks/minimal_example.
 pytest tests/ -q
 # without pytest-benchmark installed:
 pytest tests/ -q -o addopts="" --ignore=tests/test_real_edepsim_bench.py
+# leave out goop_cuda's, which take about 20 minutes on a GPU
+pytest tests/ -q -o addopts="" --ignore=tests/test_real_edepsim_bench.py --ignore=tests/test_goop_cuda.py
 ```
