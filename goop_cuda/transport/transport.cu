@@ -428,7 +428,11 @@ extern "C" int trace(const Scene *S, const Run *R, uint32_t *alive, const int *b
     for (;; turn++) {
         if (turn >= AHEAD) {  // the host stays a few rounds ahead of the GPU
             volatile uint32_t *a = alive + (turn - AHEAD) % 64;
-            while (!*a) { _mm_pause(); if (cudaGetLastError()) return -1; }
+            for (uint32_t n = 1; !*a; n++) {  // a kernel that fails never writes it: now and then ask the stream
+                _mm_pause();
+                cudaError_t error = n % (1 << 20) ? cudaPeekAtLastError() : cudaStreamQuery(q);
+                if (error != cudaSuccess && error != cudaErrorNotReady) { cudaGetLastError(); return -1; }
+            }
             if (*a <= FINISH + 1) break;
         }
         alive[turn % 64] = 0;
@@ -440,7 +444,8 @@ extern "C" int trace(const Scene *S, const Run *R, uint32_t *alive, const int *b
     }
     finish<<<blocks[4], 128, 0, q>>>(*S, *R, turn);
     Shared s;
-    if (cudaMemcpy(&s, R->shared, sizeof s, cudaMemcpyDeviceToHost) != cudaSuccess) return -1;
+    cudaMemcpy(&s, R->shared, sizeof s, cudaMemcpyDeviceToHost);
+    if (cudaGetLastError()) return -1;  // a launch returns nothing: that CUDA refused one, for lack of memory say, is known only here
     astray[0] = s.astray; astray[1] = s.ahead;
     return s.hits;
 }
@@ -468,7 +473,8 @@ extern "C" int tables(const Scene *S, uint32_t *others) {
     read_tables<<<(ROWS + 127) / 128, 128>>>(*S, (Medium *)S->media, (Surface *)S->surfaces);
     uint32_t found = 0;
     if (S->shifted[0] <= S->shifted[1]) try_shifted<<<1024, 128>>>(*S, others);
-    if (cudaMemcpy(&found, others, 4, cudaMemcpyDeviceToHost) != cudaSuccess) return -1;
+    cudaMemcpy(&found, others, 4, cudaMemcpyDeviceToHost);
+    if (cudaGetLastError()) return -1;
     return S->shifted[0] <= S->shifted[1] && !found;
 }
 
@@ -508,5 +514,6 @@ __global__ void write_photons(const __grid_constant__ Scene S, const __grid_cons
 }
 extern "C" int photons(const Scene *S, const Run *R) {
     write_photons<<<1024, 128>>>(*S, *R);
-    return cudaDeviceSynchronize();
+    cudaDeviceSynchronize();
+    return cudaGetLastError();
 }

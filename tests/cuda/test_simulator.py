@@ -4,6 +4,7 @@ usage: test_simulator.py edges                                      empty and od
 Every number is a deviation in standard deviations; a statistic passes below 4.5, and the versions made wrong on purpose must exceed it."""
 import json
 import pathlib
+import shutil
 import sys
 import tempfile
 import time
@@ -23,7 +24,7 @@ from goop.sampler import chroma_sampler
 from goop.waveform import SlicedWaveform
 from goop_cuda import files, simulator, transport, waveform as W
 from goop_cuda.simulator import Simulator
-from scenes import SCENES
+from scenes import SCENES, panels
 
 LIMIT, FIELDS = 4.5, ("adc", "offsets", "t0_ns", "pmt_id", "pe_counts")
 DELAYS = W.Delays()
@@ -179,6 +180,11 @@ def raises(f, says=""):
     except (ValueError, TypeError) as e: return says in str(e)
 
 
+def fails(f):
+    try: f()
+    except RuntimeError as e: return "failed" in str(e)
+
+
 def edges():
     scene = {k: SCENES[k]() for k in ("pixel", "wire")}
     sim, ref = Simulator(scene["pixel"].detector, seed=9), goop(scene["pixel"].detector, 450.0)
@@ -273,6 +279,22 @@ def unlit():
     print(f"argon-39: a dark step 17 minutes after the light changes nothing ({len(decays(soon))} photoelectrons), Cherenkov light alone at 1 ms has it around it ({len(decays(muon))}, up to {decays(muon).max():.0f} ns)")
 
 
+def refused():
+    """A kernel that CUDA does not start, for lack of memory for example, or that fails, is an error and not missing light."""
+    source, detector, x = transport.SOURCE, panels(), (torch.zeros(1, 3, device="cuda"), torch.tensor([1000.0], device="cuda"))
+    for launch, call in ("read_tables<<<(ROWS + 127) / 128, 128", lambda t: t.trace(*x)), ("finish<<<blocks[4], 128", lambda t: t.trace(*x)), ("write_photons<<<1024, 128", lambda t: t.photons(*x, 1)):
+        with tempfile.TemporaryDirectory() as folder:
+            transport.SOURCE = pathlib.Path(shutil.copytree(source.parent, f"{folder}/kernels")) / source.name
+            text = transport.SOURCE.read_text()
+            assert text.count(launch) == 1
+            transport.SOURCE.write_text(text.replace(launch, launch[:-3] + "4096"))  # threads per block, of which no GPU can have more than 1024
+            assert fails(lambda: call(transport.Tracer(detector, changes=()))), launch
+    transport.SOURCE = source
+    tracer = transport.Tracer(detector, changes=())
+    assert fails(lambda: tracer._trace(tracer._run(10**6, 0, state=16, ends=True)))  # photons at an address that is none; the GPU is of no use to this process afterwards
+    print("a kernel that does not start, or fails, is an error")
+
+
 if __name__ == "__main__":
     mode, *rest = sys.argv[1:]
-    (edges(), unlit()) if mode == "edges" else statistics(rest[0], *map(int, rest[1:] if rest[0] in ("wire", "pixel") else [0, *rest[1:]]))
+    (edges(), unlit(), refused()) if mode == "edges" else statistics(rest[0], *map(int, rest[1:] if rest[0] in ("wire", "pixel") else [0, *rest[1:]]))
