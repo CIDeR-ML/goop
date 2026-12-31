@@ -85,6 +85,47 @@ def output_file_complete(path, expected_events, expected_event_offset=None,
     except OSError:
         return False
 
+#: issues/ code of an event JAXTPC skipped (pysupera's Issue.NO_JAXTPC_ENTRY)
+NO_JAXTPC_ENTRY = 5
+_NO_JAXTPC_ENTRY_TEXT = 'the event has no JAXTPC entry (the simulation skipped it); left out'
+
+
+def write_skip_records(f, source, indices):
+    """Record the events of this file that were not simulated, in two places:
+
+    * ``skipped/`` (job_id, job_event, event_id, reason, detail): the events GOOP
+      itself could not simulate. dprod checks that every input event is written or
+      listed here. Written (empty) for every dprod input, so that an empty table
+      means "nothing skipped".
+    * ``issues/`` (pysupera's layout: event, code, message, codes/code|name|description):
+      the events JAXTPC skipped. They are no input of this stage in dprod's
+      bookkeeping (not in step_deposit), so they are reported, not skipped again.
+    """
+    if source.event_table is None:
+        return
+    str_dt = h5py.string_dtype()
+    own = [i for i in indices if source.skips.get(i, ('',))[0] == 'own']
+    up = [i for i in indices if source.skips.get(i, ('',))[0] == 'upstream']
+    g = f.create_group('skipped')
+    for k in ('job_id', 'job_event', 'event_id'):
+        g.create_dataset(k, data=np.array([int(source.event_table[k][i]) for i in own], dtype=np.int64))
+    g.create_dataset('reason', data=[source.skips[i][1] for i in own], dtype=str_dt)
+    g.create_dataset('detail', data=[source.skips[i][2] for i in own], dtype=str_dt)
+    if up:
+        g = f.create_group('issues')
+        g.create_dataset('event', data=np.array(up, dtype=np.int64))  # event index in the source file
+        g.create_dataset('code', data=np.full(len(up), NO_JAXTPC_ENTRY, dtype=np.int32))
+        g.create_dataset('message', dtype=str_dt, data=[
+            'event_id %d (job %d, event %d): JAXTPC skipped it (%s: %s)' % (
+                int(source.event_table['event_id'][i]), int(source.event_table['job_id'][i]),
+                int(source.event_table['job_event'][i]), source.skips[i][1], source.skips[i][2])
+            for i in up])
+        c = g.create_group('codes')
+        c.create_dataset('code', data=np.array([NO_JAXTPC_ENTRY], dtype=np.int32))
+        c.create_dataset('name', data=['NO_JAXTPC_ENTRY'], dtype=str_dt)
+        c.create_dataset('description', data=[_NO_JAXTPC_ENTRY_TEXT], dtype=str_dt)
+
+
 def get_num_labels(dist:torch.distributions.Distribution):
     if dist is None:
         return None
@@ -533,32 +574,41 @@ def main(argv=None):
     print(f'  GOOP creation:    {t_goop:.1f}s')
 
     # ---- Warmup ----
+    to_simulate = [i for i in range(start_event, start_event + num_events) if i not in source.skips]
+    if source.skips:
+        n_up = sum(1 for i in range(start_event, start_event + num_events)
+                   if source.skips.get(i, ('',))[0] == 'upstream')
+        print(f'  Not simulated:  {n_up} event(s) JAXTPC skipped, '
+              f'{num_events - len(to_simulate) - n_up} without deposits')
     print('  Warmup...', end='', flush=True)
     t_warmup = time.time()
-    warmup_idx = min(start_event, total_events - 1)
-    seed_for_event(args.seed, event_seed(warmup_idx))
-    pos, nph, tns, lbl, pdg, des, _ = to_cuda(source.light(source.load(warmup_idx)))
-    if use_time_window:
-        rand_time_tpcs_ns = throw_in_time_window(pos, nph, tns, lbl, time_window_ns=args.time_window_ns, pdgs=pdg, de=des)
-        pos = rand_time_tpcs_ns["pos_mm"]
-        nph = rand_time_tpcs_ns["n_photons"]
-        tns = rand_time_tpcs_ns["t_step"]
-        lbl = rand_time_tpcs_ns["labels"]
-        pdg = rand_time_tpcs_ns["pdgs"]
-        des = rand_time_tpcs_ns["de"]
-    if args.voxel_dx > 0:
-        pos_vox, nph_vox, tns_vox, lbl_vox = voxelize_labeled(pos, nph, tns, lbl, args.voxel_dx)
-        warmup_wfs = goop_sim.simulate(
-            pos_vox, nph_vox, tns_vox, labels=lbl_vox, stitched=True, subtract_t0=not use_time_window
-        )
-        del warmup_wfs, pos, pos_vox, nph, nph_vox, tns, tns_vox, lbl, lbl_vox, pdg, des
+    if not to_simulate:
+        print(' no event to simulate', end='')
     else:
-        warmup_wfs = goop_sim.simulate(
-            pos, nph, tns, labels=lbl, stitched=True, subtract_t0=not use_time_window
-        )
-        del warmup_wfs, pos, nph, tns, lbl, pdg, des
-    gc.collect()
-    torch.cuda.empty_cache()
+        warmup_idx = to_simulate[0]
+        seed_for_event(args.seed, event_seed(warmup_idx))
+        pos, nph, tns, lbl, pdg, des, _ = to_cuda(source.light(source.load(warmup_idx)))
+        if use_time_window:
+            rand_time_tpcs_ns = throw_in_time_window(pos, nph, tns, lbl, time_window_ns=args.time_window_ns, pdgs=pdg, de=des)
+            pos = rand_time_tpcs_ns["pos_mm"]
+            nph = rand_time_tpcs_ns["n_photons"]
+            tns = rand_time_tpcs_ns["t_step"]
+            lbl = rand_time_tpcs_ns["labels"]
+            pdg = rand_time_tpcs_ns["pdgs"]
+            des = rand_time_tpcs_ns["de"]
+        if args.voxel_dx > 0:
+            pos_vox, nph_vox, tns_vox, lbl_vox = voxelize_labeled(pos, nph, tns, lbl, args.voxel_dx)
+            warmup_wfs = goop_sim.simulate(
+                pos_vox, nph_vox, tns_vox, labels=lbl_vox, stitched=True, subtract_t0=not use_time_window
+            )
+            del warmup_wfs, pos, pos_vox, nph, nph_vox, tns, tns_vox, lbl, lbl_vox, pdg, des
+        else:
+            warmup_wfs = goop_sim.simulate(
+                pos, nph, tns, labels=lbl, stitched=True, subtract_t0=not use_time_window
+            )
+            del warmup_wfs, pos, nph, tns, lbl, pdg, des
+        gc.collect()
+        torch.cuda.empty_cache()
     t_warmup = time.time() - t_warmup
     print(f' {t_warmup:.1f}s\n')
 
@@ -609,17 +659,20 @@ def main(argv=None):
         event_start = start_event + file_idx * events_per_file
         event_end = min(event_start + events_per_file, start_event + num_events)
         n_in_file = event_end - event_start
+        # the source events of this file that are simulated (skips: recorded, not simulated)
+        file_events = [i for i in range(event_start, event_end) if i not in source.skips]
+        n_written = len(file_events)
 
         optical_path = os.path.join(
             optical_dir, f'{dataset_name}_sensor_optical_{output_file_idx:04d}.h5')
 
         print(f'File {output_file_idx:04d}: events {event_start}\u2013{event_end-1} '
-              f'({n_in_file} events)')
+              f'({n_in_file} events' + (f', {n_in_file - n_written} not simulated)' if n_written < n_in_file else ')'))
 
         if os.path.exists(optical_path):
             if args.skip_existing:
                 if output_file_complete(
-                    optical_path, n_in_file,
+                    optical_path, n_written,
                     expected_event_offset=event_start,
                     expected_source_file=source.path,
                 ):
@@ -649,11 +702,13 @@ def main(argv=None):
                     sampler_config=sampler_meta,
                     delay_chain=delay_meta,
                     aux_photon_sources=aux_meta,
-                    n_events=n_in_file,
+                    n_events=n_written,
                     global_event_offset=event_start,
                 )
                 if source.event_table is not None:  # dprod's event_table id reader
-                    f.create_dataset('events', data=source.event_table[event_start:event_end])
+                    # row k <-> group event_{k:03d}: the events written, in source order
+                    f.create_dataset('events', data=source.event_table[file_events])
+                write_skip_records(f, source, range(event_start, event_end))
 
                 # Start workers
                 save_queue = None
@@ -674,11 +729,11 @@ def main(argv=None):
 
                 with concurrent.futures.ThreadPoolExecutor(max_workers=1) as prefetch:
                     # Submit first load immediately
-                    future = prefetch.submit(source.load, event_start)
+                    if file_events:
+                        future = prefetch.submit(source.load, file_events[0])
 
-                    for evt_idx in range(event_start, event_end):
+                    for local_idx, evt_idx in enumerate(file_events):
                         seed_for_event(args.seed, event_seed(evt_idx))
-                        local_idx = evt_idx - event_start
                         event_key = f'event_{local_idx:03d}'
 
                         n_labels = get_num_labels(label_dist)
@@ -694,8 +749,8 @@ def main(argv=None):
                         t_load = time.time() - t0
 
                         # 2. Submit prefetch for next event
-                        if evt_idx + 1 < event_end:
-                            future = prefetch.submit(source.load, evt_idx + 1)
+                        if local_idx + 1 < n_written:
+                            future = prefetch.submit(source.load, file_events[local_idx + 1])
 
                         # 3. Light generation (jaxtpc on GPU, or step-file passthrough)
                         t0 = time.time()
@@ -785,7 +840,7 @@ def main(argv=None):
                         t.join()
 
             os.replace(tmp_path, optical_path)
-            processed_events += n_in_file
+            processed_events += n_written
         finally:
             if os.path.exists(tmp_path):
                 os.remove(tmp_path)
@@ -793,7 +848,7 @@ def main(argv=None):
         # File size
         optical_mb = os.path.getsize(optical_path) / (1024 * 1024)
         print(f'  \u2192 optical: {optical_mb:.1f} MB '
-              f'({optical_mb / n_in_file * 1024:.1f} KB/event)')
+              f'({optical_mb / max(n_written, 1) * 1024:.1f} KB/event)')
         print()
 
     total_elapsed = time.time() - total_start

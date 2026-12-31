@@ -252,3 +252,102 @@ def test_format3_source(tmp_path):
     assert pdg is None and n == 2
     np.testing.assert_array_equal(open_source([str(step), str(deposit)], "volume").load(0)[3], [1, 1])
     np.testing.assert_array_equal(open_source([str(step), str(deposit)], "track").load(0)[3], [1, 2])
+
+
+def _format3_files(tmp_path, deposit_events, skipped=(), empty=()):
+    """A format-3 step + mctruth pair with events 600, 601, 602 (job 3), and a
+    step_deposit file holding `deposit_events` (`empty` ones without deposits) and
+    listing `skipped` in its skipped/ table, as JAXTPC writes them."""
+    import h5py
+    import numpy as np
+
+    step, mctruth, deposit = tmp_path / "e_step.h5", tmp_path / "e_mctruth.h5", tmp_path / "deposit.h5"
+    with h5py.File(step, "w") as f, h5py.File(mctruth, "w") as m:
+        f.create_group("schema").attrs["role"] = "step"
+        for k in range(3):
+            g = f.create_group(f"entry_{k:06d}")
+            g.attrs.update(job_id=3, job_event=k, event_id=600 + k)
+            g["positions"] = np.arange(6, dtype=np.float32).reshape(2, 3)
+            g["t"] = np.array([10, 20], dtype=np.float32)
+            g["de"] = np.ones(2, dtype=np.float32)
+            g["track_id"] = np.array([0, 0], dtype=np.int32)
+            g = m.create_group(f"entry_{k:06d}")
+            g["particle"] = np.array([(0, 0)], dtype=[("track_id", "i4"), ("ancestor_track_id", "i4")])
+            g["primary"] = np.array([(0, 7)], dtype=[("track_id", "i4"), ("interaction_id", "i4")])
+    s = h5py.string_dtype()
+    with h5py.File(deposit, "w") as f:
+        f.create_group("config").attrs.update(role="step_deposit", n_volumes=1)
+        for n, eid in enumerate(deposit_events):
+            e = f.create_group(f"entry_{n:06d}")
+            e.attrs["event_id"] = eid
+            v = e.create_group("volume_0")
+            if eid not in empty:
+                v["step_index"] = np.array([0, 1], dtype=np.uint32)
+                v["photons"] = np.array([2.0, 3.0], dtype=np.float32)
+        g = f.create_group("skipped")
+        g["job_id"] = np.array([3] * len(skipped), dtype=np.int64)
+        g["job_event"] = np.array([e - 600 for e in skipped], dtype=np.int64)
+        g["event_id"] = np.array(list(skipped), dtype=np.int64)
+        g["entry"] = np.array([-1] * len(skipped), dtype=np.int64)
+        g.create_dataset("reason", data=["capacity_overflow"] * len(skipped), dtype=s)
+        g.create_dataset("detail", data=["total_pad"] * len(skipped), dtype=s)
+    return step, deposit
+
+
+def test_format3_source_skips(tmp_path):
+    """An event JAXTPC skipped (no step_deposit entry, listed in its skipped/) and an
+    entry without deposits are not simulated; an event missing with no skip record
+    is an error (wrong file pair), not a silent skip."""
+    import pytest
+    from production.inputs import NO_DEPOSITS, open_source
+
+    step, deposit = _format3_files(tmp_path, [600, 602], skipped=[601], empty=[602])
+    src = open_source([str(step), str(deposit)], "interaction")
+    assert src.n_events == 3
+    assert src.skips == {1: ("upstream", "capacity_overflow", "total_pad"),
+                         2: ("own", NO_DEPOSITS, "step_deposit entry entry_000001 has no deposits")}
+    assert src.load(0)[3].tolist() == [7, 7]
+
+    step, deposit = _format3_files(tmp_path, [600, 602])  # 601 missing, not in skipped/
+    with pytest.raises(ValueError, match="does not list it in skipped/"):
+        open_source([str(step), str(deposit)], "interaction")
+
+    step, deposit = _format3_files(tmp_path, [600, 601, 602])
+    assert open_source([str(step), str(deposit)], "interaction").skips == {}
+
+
+def test_skip_records(tmp_path):
+    """run_batch's records of the events not simulated, in the layouts dprod reads:
+    skipped/ (equal-length job_id, job_event, reason, detail) for GOOP's own skips,
+    issues/ (pysupera's event, code, message, codes/code|name) for JAXTPC's."""
+    import h5py
+    import numpy as np
+    from production.inputs import NO_DEPOSITS, open_source
+
+    spec = importlib.util.spec_from_file_location("run_batch_skip_mod", str(RUN_BATCH))
+    rb = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(rb)
+
+    step, deposit = _format3_files(tmp_path, [600, 602], skipped=[601], empty=[602])
+    src = open_source([str(step), str(deposit)], "interaction")
+    out = tmp_path / "optical.h5"
+    with h5py.File(out, "w") as f:
+        rb.write_skip_records(f, src, range(3))
+    dec = lambda a: [x.decode() if isinstance(x, bytes) else str(x) for x in a]
+    with h5py.File(out, "r") as f:
+        g = f["skipped"]
+        assert g["job_id"][()].tolist() == [3] and g["job_event"][()].tolist() == [2]
+        assert g["event_id"][()].tolist() == [602] and dec(g["reason"][()]) == [NO_DEPOSITS]
+        assert len(g["detail"]) == 1
+        g = f["issues"]
+        assert g["event"][()].tolist() == [1] and g["code"][()].tolist() == [rb.NO_JAXTPC_ENTRY]
+        assert "event_id 601" in dec(g["message"][()])[0]
+        assert dec(g["codes/name"][()]) == ["NO_JAXTPC_ENTRY"] and g["codes/code"][()].tolist() == [5]
+
+    # nothing skipped: an empty skipped/ table ("none"), no issues/ group
+    step, deposit = _format3_files(tmp_path, [600, 601, 602])
+    src = open_source([str(step), str(deposit)], "interaction")
+    with h5py.File(out, "w") as f:
+        rb.write_skip_records(f, src, range(3))
+    with h5py.File(out, "r") as f:
+        assert len(f["skipped/job_id"]) == 0 and len(f["skipped/reason"]) == 0 and "issues" not in f

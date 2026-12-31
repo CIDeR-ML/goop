@@ -10,6 +10,12 @@ returns a source with
 * ``load(i)``: read event ``i`` on the CPU (run_batch calls it in its prefetch thread)
 * ``light(loaded)``: turn that into GOOP inputs on the main thread; only jaxtpc's
   light simulation does GPU work here
+* ``skips``: ``{i: (kind, reason, detail)}`` for the events that are not simulated.
+  ``kind`` is ``'upstream'`` for an event JAXTPC skipped (no step_deposit entry; it is
+  listed in step_deposit's ``skipped/`` table) and ``'own'`` for an event GOOP itself
+  cannot simulate (a step_deposit entry without deposits). run_batch records the
+  first in the output's ``issues/`` group (as pysupera does: the event is not an
+  input of this stage) and the second in its ``skipped/`` table.
 
 GOOP inputs are numpy ``(pos_mm, n_photons, t_ns, labels, pdgs or None, dE, n_steps)``.
 """
@@ -21,6 +27,21 @@ import numpy as np
 
 LABEL_KEYS = ('volume', 'interaction', 'track', 'ancestor')
 EVENT_ID_DTYPE = [('job_id', 'i8'), ('job_event', 'i8'), ('event_id', 'i8')]
+
+#: skips[i][1] of an event GOOP cannot simulate: its step_deposit entry has no deposits
+NO_DEPOSITS = 'no_deposits'
+
+
+def _text(x):
+    return x.decode() if isinstance(x, bytes) else str(x)
+
+
+def read_jaxtpc_skipped(f):
+    """{event_id: (reason, detail)} from a JAXTPC file's ``skipped/`` table ({} without one)."""
+    if 'skipped' not in f:
+        return {}
+    g = f['skipped']
+    return {int(e): (_text(r), _text(d)) for e, r, d in zip(g['event_id'][()], g['reason'][()], g['detail'][()])}
 
 
 def file_role(path):
@@ -73,12 +94,26 @@ class Format3Source:
         with h5py.File(deposit_path, 'r') as f:
             self._deposit_entry = {int(f[k].attrs['event_id']): k for k in f if k.startswith('entry_')}
             self.n_volumes = int(f['config'].attrs['n_volumes'])
+            jaxtpc_skipped = read_jaxtpc_skipped(f)
+            # an entry with no volume holding deposits: nothing to simulate
+            empty = {e for e, k in self._deposit_entry.items()
+                     if not any('step_index' in g for g in f[k].values() if isinstance(g, h5py.Group))}
         with h5py.File(step_path, 'r') as f:
             self._entries = sorted(k for k in f if k.startswith('entry_'))
             self.event_table = np.array(
                 [tuple(int(f[k].attrs[a]) for a in ('job_id', 'job_event', 'event_id')) for k in self._entries],
                 dtype=EVENT_ID_DTYPE)
         self.n_events = len(self._entries)
+        self.skips = {}
+        for i, (job, job_event, eid) in enumerate(self.event_table.tolist()):
+            if eid in empty:
+                self.skips[i] = ('own', NO_DEPOSITS, f'step_deposit entry {self._deposit_entry[eid]} has no deposits')
+            elif eid not in self._deposit_entry:
+                if eid not in jaxtpc_skipped:  # missing without a skip record: wrong file pair
+                    raise ValueError(f'{deposit_path} has no entry for event {eid} (job {job}, event {job_event}) '
+                                     f'of {step_path} and does not list it in skipped/')
+                reason, detail = jaxtpc_skipped[eid]
+                self.skips[i] = ('upstream', reason, detail)
         self.description = f'format 3 (step + step_deposit {deposit_path})'
 
     def load(self, i):
@@ -153,6 +188,7 @@ class EdepsimSource:
                 self._photon_entry = {int(f[k].attrs['event_id']): k for k in f if k.startswith('entry_')}
             if not self._photon_entry:
                 raise ValueError(f'{photons_path} has no entry_* groups')
+        self.skips = {}  # every event is simulated
         self.description = 'edep-sim + ' + (f'photons from {photons_path}' if photons_path else 'jaxtpc light')
 
     def load(self, i):
