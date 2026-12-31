@@ -1,6 +1,6 @@
 """The light of whole edep-sim jobs: GOOP's production/run_batch.py with doraemon_wire.yml or doraemon_pixel.yml, done by goop_cuda. How to use it: production/cuda/README.md.
     python production/cuda/run.py wire OUT edepsim_jNNNNNN-NNNNNN_step.h5 [more jobs] sim_wire_step_deposit_....h5 [more] --seed 1
-One file per edep-sim job, OUT/optical_wire_jNNNNNN-NNNNNN.h5. A file has this name only when it is complete; run again, it makes those that are missing.
+One file per edep-sim job, OUT/optical_wire_sensor_optical_jNNNNNN-NNNNNN.h5, in GOOP's layout. A file has this name only when it is complete; run again, it makes those that are missing.
 An input that cannot be read or an event that cannot be right costs the file of its job, not the others: the end says which are missing and why, and the exit code is 1. Any other error ends the run."""
 import argparse
 import functools
@@ -22,7 +22,7 @@ import h5py
 import hdf5plugin  # noqa: F401  the filter of the input files
 import numpy as np
 import torch
-from goop_cuda.files import LAST_TICK, Reader, Writer
+from goop_cuda.files import LAST_TICK, Writer
 from goop_cuda.simulator import COLUMNS, Simulator
 
 DETECTORS = dict(wire="detector_config_reflect_reflect3wires", pixel="detector_config_pixel")  # chroma-lar's, as in GOOP's configurations
@@ -139,7 +139,9 @@ def configs(files):
     for source, path in files:
         why = config = None
         try:
-            with Reader(reading(path)) as f: config = f.config
+            with h5py.File(reading(path)) as f:
+                config = dict(f["config"].attrs)
+                if config["n_events"] != sum(k.startswith("event_") for k in f): raise ValueError("events are missing")
         except Exception as e: why = f"is there, but damaged: {e}"
         yield source, None, why, config
 
@@ -217,10 +219,10 @@ def main():
                         quenching="multiply each step's mean number of scintillation photons by 0.71 (protons, other baryons, d, t; SBND's QProton) or 0.43 (He-3, alphas, heavier nuclei; LArSoft's QAlpha); needs --physical").items():
         a.add_argument(f"--{k}", action="store_true", help=what)
     a.add_argument("--dark-rate", type=float, default=2000.0, metavar="HZ", help="dark counts per PMT, a group of their own in the file; 2000")
-    a.add_argument("--noise", type=float, default=3.7, metavar="ADC", help="electronic noise per sample, which the reader adds; 3.7")
+    a.add_argument("--noise", type=float, default=3.7, metavar="ADC", help="electronic noise per sample, which goop_cuda.files.view adds; 3.7")
     a = a.parse_args()
     inputs = [q if (q := p.resolve()).name == p.name else p.parent.resolve() / p.name for p in a.inputs]  # a link to a file of another name keeps its own: it says which job this is, and the mctruth file is beside it
-    files = {p: a.out / f"optical_{a.readout}_{p.name.removeprefix('edepsim_').removesuffix('_step.h5')}.h5" for p in inputs if p.name.endswith("_step.h5")}
+    files = {p: a.out / f"optical_{a.readout}_sensor_optical_{p.name.removeprefix('edepsim_').removesuffix('_step.h5')}.h5" for p in inputs if p.name.endswith("_step.h5")}
     if not files or len({*files.values()}) < sum(p.name.endswith("_step.h5") for p in inputs): raise ValueError("give at least one *_step.h5, and none twice")
     missing = [p for p in files if not files[p].exists()]
     deposits, columns = [p for p in inputs if p not in files], COLUMNS if a.cherenkov else COLUMNS[:1] if a.physical else ()
@@ -233,8 +235,7 @@ def main():
     failed = {}
     for source, _, why, made in finished:
         if why: failed[source] = why; continue
-        made = {"quenching": False} | made  # files from before this switch lack it
-        wanted = dict(simulator_key=sim.key, changes=json.dumps(sorted(sim.changes)), dark_rate_hz=a.dark_rate, noise_level=round(a.noise * 65536), source_file=str(source), **mode)
+        wanted = dict(simulator_key=sim.key, changes=json.dumps(sorted(sim.changes)), dark_rate_hz=a.dark_rate, noise_adc=a.noise, source_file=str(source), **mode)
         if other := {k: (made.get(k), v) for k, v in wanted.items() if made.get(k) != v}: raise ValueError(f"{files[source]} exists, but was made otherwise (there, here): {other}")
         print(f"{files[source]} is there already")
 
@@ -242,7 +243,7 @@ def main():
     spent, began = [0.0] * 3, time.perf_counter()
     for path, events in itertools.groupby(ahead(simulate(sim, a.readout, ahead(events, 32), spent), 4), key=lambda e: e[0]):
         written, skipped, photons = [], [], set()
-        f = Writer(files[path], sim.n_channels, seed=a.seed, key=sim.key, changes=sim.changes, dark_rate=a.dark_rate, noise=a.noise, threads=len(os.sched_getaffinity(0)), **mode,
+        f = Writer(files[path], sim.n_channels, seed=a.seed, key=sim.key, changes=sim.changes, dark_rate=a.dark_rate, noise_adc=a.noise, **mode,
                    dataset_name=f"optical_{a.readout}", detector=DETECTORS[a.readout], source_file=str(path))
         try:
             with f:
@@ -255,11 +256,11 @@ def main():
                         break  # the end of the file, before anything of the next one is looked at
                     if out is None: skipped.append((*ids, source))
                     else:
-                        f.write(n, out.labels, *out.waveforms)
+                        f.write(n, out.interactions)
                         written.append(ids), photons.add(source)
                 for name, rows, more in ("events", written, []), ("skipped", skipped, [("reason", "S200")]):  # row k of `events` is event_k, as in GOOP's files
                     f.file.create_dataset(name, data=np.array(rows, [(k, "i8") for k in IDS] + more), fletcher32=bool(rows))
-                f.file["config"].attrs["deposit_file"] = json.dumps(sorted(photons))
+                f.file["config"].attrs.update(deposit_file=json.dumps(sorted(photons)), file_index=(written + skipped)[0][0])  # the job
         except ValueError as e:
             failed[path] = str(e)
             print(f"{files[path]} is not made: {e}", flush=True)

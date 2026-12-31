@@ -6,9 +6,9 @@ The light of a liquid-argon detector on one GPU, in CUDA: energy deposits in, ea
 
 - an NVIDIA GPU with 11 GB (tested: RTX 2080 Ti, A100)
 - the environment of [`environment.yml`](../environment.yml): PyTorch, chroma-lar with the TriChroma that it pins, h5py, scipy
-- `nvcc` and `g++` on `PATH`, with the headers of cuRAND and CUB; the environment has all of it, a full CUDA toolkit too. The kernels and the file coder are compiled at first use, one library per GPU architecture, detector type and set of options, into `build/` of this repository; `GOOP_CUDA_BUILD=/other/folder` puts them elsewhere. The first event of a new combination therefore takes a minute or more. Tested with this environment (PyTorch 2.5.1, CUDA 12.1, g++ 11.4) and with PyTorch 2.13 and CUDA 12.9.
+- `nvcc` and `g++` on `PATH`, with the headers of cuRAND and CUB; the environment has all of it, a full CUDA toolkit too. The kernels are compiled at first use, one library per GPU architecture, detector type and set of options, into `build/` of this repository; `GOOP_CUDA_BUILD=/other/folder` puts them elsewhere. The first event of a new combination therefore takes a minute or more. Tested with this environment (PyTorch 2.5.1, CUDA 12.1, g++ 11.4) and with PyTorch 2.13 and CUDA 12.9.
 
-Reading files (`goop_cuda.files.Reader`) needs numpy, h5py and g++, no GPU.
+Reading files needs h5py alone.
 
 ## An event
 
@@ -80,19 +80,18 @@ An RTX 2080 Ti takes 67 (wire) and 62 (pixel) in the physical mode. A new proces
 ## Files
 
 ```python
-from goop_cuda.files import Reader, Writer
+import h5py
+from goop_cuda.files import Writer, view
 
 with Writer("events.h5", sim.n_channels, seed=1, key=sim.key, changes=sim.changes, dark_rate=sim.dark_rate_hz,
             physical=sim.physical, cherenkov=sim.cherenkov, argon39=sim.argon39, quenching=sim.quenching) as f:
-    f.write(0, out.labels, *out.waveforms)      # event number, then what simulate gave
-with Reader("events.h5") as f:
-    f.labels(0)                                 # groups of the file's first event
-    f.read(0)                                   # their samples as simulated: labels, adc, offsets, t0_ns, pmt_id, chunks, pe_counts
-    f.read(0, 5, dark=False)                    # interaction 5 alone
-    f.view(0)                                   # all groups summed, with electronic noise: what the PMTs record
+    f.write(0, out.interactions)                # event number, then what simulate gave
+with h5py.File("events.h5") as f:
+    f["event_000/label_5/adc"][:]               # interaction 5 of the file's first event, as simulated
+    view(f, 0)                                  # all labels summed, with electronic noise: what the PMTs record
 ```
 
-About 2 MB per event (0.7 in the physical mode), lossless. **This is not GOOP's layout**: `production/load.py` and other readers of GOOP's files do not read it. [`docs/FILES.md`](docs/FILES.md) has the layout and the definition of the noise.
+The files have GOOP's layout and gzip, lossless, 3 MB (physical mode) to 7 MB per event: `goop.io`, `production/load.py` and pimm-data read them. The noise is not in the samples, `view` adds it. [`docs/FILES.md`](docs/FILES.md) has the layout and the definition of the noise.
 
 ## Known limits
 
@@ -101,7 +100,7 @@ About 2 MB per event (0.7 in the physical mode), lossless. **This is not GOOP's 
 - **Absorption in argon with `fast_functions` off** (and in TriChroma): the free path comes from a random number of 23 bits. With GOOP's optics, where about 1 photon in 10^6 is absorbed in argon, 12% too few are. With the switch on the number is right within its error of 1%. Neither changes the detected light noticeably.
 - **Time in wire on a busy node.** The samples are copied into the computer's memory. Where other jobs keep that memory busy, a wire event with GOOP's optics took up to 90 ms instead of 84.
 - **Light yield of the physical mode** rests on constants that are measured with large errors, and 0.12 photoelectrons per photon at a coated window: [`docs/PHYSICAL.md`](docs/PHYSICAL.md). Nothing here has been compared with data.
-- **Rounding:** each interaction's samples are rounded to whole ADC, as in GOOP. Sums over long stretches of dim light come out too large by about one photoelectron per chunk (`docs/FILES.md`).
+- **Rounding:** each interaction's samples are rounded to whole ADC, as in GOOP. Sums over long stretches of dim light come out too large by one to two photoelectrons per stretch of each label (`docs/FILES.md`).
 
 ## Tests
 
@@ -121,5 +120,5 @@ Two of its detectors need the PMT profiles from TriChroma's sources: `TRICHROMA=
 | `transport/` | the photons: `transport.cu`, geometry, physics, the scene compiled from a Chroma detector |
 | `optics.py`, `light.py` | constants of the physical mode with their sources; Cherenkov light, argon-39, quenching |
 | `waveform.py`, `csrc/` | delays, chunks, pulses, digitization; kernels |
-| `files/` | the event files and their coder |
+| `files.py` | the event files, the electronic noise |
 | `build.py` | compiles and loads a kernel |

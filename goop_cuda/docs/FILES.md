@@ -1,81 +1,68 @@
 # Event files
 
-`goop_cuda.files` writes simulated events into one HDF5 file and reads them back. A file holds the noiseless ADC samples of every interaction bit for bit, dark counts and argon-39's light as groups of their own, and level and seed of the electronic noise. The reader adds that noise, the same samples on every machine.
+`goop_cuda.files.Writer` writes simulated events into one HDF5 file in GOOP's layout, lossless, compressed with HDF5's own shuffle and gzip. So h5py reads it on any system, and `goop.io.load_event_light`, `production/load.py` and pimm-data read it like a file of GOOP's. pimm-data finds only files named `<dataset_name>_sensor_*.h5`, as `production/cuda/run.py` names them. gzip has a checksum: an array that was damaged on the disk gives an error, not other numbers.
 
-- **Writing.** `Writer(path, ...)` fills `path + ".part"` and renames it in `close()`, which `with` calls only if no exception ended it. So a file with its final name is complete. `Reader(path, partial=True)` reads a `.part`, except that of a killed process, which h5py refuses. A second writer of the same `.part` gets a BlockingIOError.
-- **Threads.** `write` takes about as long as the simulation and releases Python's lock, so let one thread write while the next event is simulated, as `production/cuda/run.py` does.
-- **(seed, event number) must be unique over a campaign.** Two events with the same pair and detector have the same dark counts and the same decays of argon-39. Give each input file its own seed, or one seed and a number that counts through the campaign, at most 2^23 - 2.
-
-## Views
-
-| call | gives |
-|---|---|
-| `f.labels(i)` | labels of the file's i-th event; -1 is the dark counts, -2 argon-39 |
-| `f.read(i, labels=None, dark=True, argon39=True)` | the arrays that were written, one row of `chunks` and `pe_counts` per group |
-| `f.view(i, labels=None, dark=True, noise=None, window=None, argon39=True)` | the sum of those groups as one set of waveforms, what the PMTs would record |
-
-`labels` is one interaction, several, or None for all. `dark` and `argon39` say whether those groups come along, if the event has them. `noise` is in ADC per sample: None means the file's level (3.7 by default), 0 none. `window=(a, b)` gives every PMT one chunk of the ticks a .. b - 1, with noise also where there is no light; without it, only the stored stretches come back.
-
-A view is `clip(pedestal + sum over groups of (sample - pedestal) + n, 0, 2^n_bits - 1)`. n belongs to the PMT and the tick, not to the view: to add or subtract two views, take the noise once.
+Each interaction has its own samples. The dark counts and argon-39's light are two more labels, -1 and -2. `goop.io` and pimm-data sort the labels by number, so these two come before the interactions. **The electronic noise is not in the samples:** the file has its standard deviation and its key, and `goop_cuda.files.view` adds it, the same numbers every time. `view` needs numpy and h5py, no GPU.
 
 ## Layout
 
-`/config`, attributes:
+| | type | |
+|---|---|---|
+| `/config` | attributes | see below |
+| `/event_000`, `/event_001`, ... | group | in the order of writing. Attributes: `event`, the simulation's number of the event, and `n_labels` |
+| `/event_000/label_5` | group | interaction 5; `label_-1` has the dark counts, `label_-2` argon-39's light |
+| `/event_000/label_5/adc` | uint16 | samples of 1 ns in ADC, without electronic noise, around the pedestal; pulses go down |
+| `/event_000/label_5/offsets` | int64 | stretch k (GOOP's chunk) is `adc[offsets[k]:offsets[k + 1]]` |
+| `/event_000/label_5/t0_ns` | float32 | time of a stretch's first sample, in ns after the event's first step |
+| `/event_000/label_5/pmt_id` | int32 | PMT of a stretch |
+| `/event_000/label_5/pe_counts` | int32 | photoelectrons in each PMT |
 
-| attribute | |
+| attribute of `/config` | |
 |---|---|
-| `format`, `version` | "goop_cuda events", 1; the reader refuses others |
-| `tick_ns`, `n_channels`, `pedestal`, `n_bits`, `digitized`, `label_key` | 1.0; number of PMTs; 29490.0; 15; True; "interaction" |
-| `n_events` | written by `close`; missing in a `.part` |
+| `tick_ns`, `n_channels`, `pedestal`, `n_bits`, `digitized`, `label_key` | as in GOOP's files: 1.0; number of PMTs; 29490.0; 15; True; "interaction" |
+| `n_events` | written at the end |
 | `seed` | the one given to `Simulator`; for the record only |
 | `simulator_key` | `Simulator.key`, 32 bits made of seed, mesh and mode; the light and the noise follow from this one |
 | `changes` | JSON list of the switches that were on |
-| `physical`, `cherenkov`, `argon39`, `quenching` | the simulator's; `argon39` is True exactly if the events have a group -2 |
-| `dark_rate_hz` | per PMT; above 0 exactly if the events have a group -1 |
-| `noise_level`, `noise_unit` | an integer in units of 2^-16 ADC (3.7 is 242483); 2^-16 |
-| `pulse` | JSON, the pulse that the coder expects. A wrong one costs bytes, never samples |
-| `checksum` | CRC-32 of the other attributes, sorted by name: name, then the text or the raw bytes |
+| `physical`, `cherenkov`, `argon39`, `quenching` | the simulator's |
+| `dark_rate_hz` | dark counts per PMT |
+| `noise_adc` | standard deviation of the electronic noise, 3.7 by default |
 
-Further keyword arguments of `Writer` become attributes too; the names above are refused.
+Further keyword arguments of `Writer` become attributes too.
 
-`/coder`: `filter`, the integer constants of the predictor; `map` and `freq`, one row per set of entropy tables, trained while writing, normally on the first event only.
+## What the PMTs record
 
-`/event_000`, `/event_001`, ...: one per event, numbered in the order of writing; bytes, with the attributes `event` (the simulation's number, 32 bits, once per file), `noise_seed` (64 bits) and `coder` (row of `map` and `freq`). The bytes are the length of the head (uint32, little-endian), the head, and the coded units one after the other. The head is zlib: a JSON line with name, type and shape of each array, then the arrays, each with its bytes grouped by significance:
+`view(file, i, labels=None, noise_adc=None, window=None)` gives the event `/event_00i` (i is its place in the file, not the attribute `event`) as one set of waveforms, with `adc`, `offsets`, `t0_ns` and `pmt_id` as in a label:
 
-| array | shape | |
-|---|---|---|
-| `labels` | group | label of each interaction, -2 for argon-39, -1 for the dark counts |
-| `chunks` | group + 1 | chunks `chunks[g] .. chunks[g+1] - 1` belong to group g |
-| `length` | chunk | samples; `offsets` is their running sum |
-| `t0_ns`, `pmt_id` | chunk | time of the first sample since the event's first step (float32); PMT |
-| `pe_counts` | group, PMT | photoelectrons |
-| `units` | unit + 1 | the same for units: whole chunks of one group, at least 131,072 samples except at its end |
-| `unit_bytes`, `unit_hash` | unit | coded size, negative if the samples are stored as they are; 32-bit hash of the samples, compared on every read |
+clip(pedestal + sum over the labels of (sample - pedestal) + noise, 0, 2^n_bits - 1)
 
-Each unit is coded on its own: a Kalman filter of the pulse predicts each sample, rANS codes the difference, all in integers as [`codec.cpp`](../files/codec.cpp) defines it.
+`labels` chooses some of the labels, `noise_adc=0` leaves the noise out. `window=(a, b)` gives every PMT one stretch of the ticks a .. b - 1, with noise also where there is no light; without it, only the stretches with light come back, those that overlap as one.
 
-**Damage** to anything that is used is reported as an error, but with some damaged files the HDF5 library does not return, and `Reader(path)` with it. For files of doubtful origin, open them in a process that may be ended from outside.
+The noise belongs to the PMT and the tick, not to the view: to add or subtract two views, take the noise once. A saturated sample gets noise too, where a real ADC would stay at its limit.
 
 ## The noise
 
-For a chunk with first sample at `t0_ns`, sample k has the tick `t0_ns + k`: whole ns since the event's first step, negative ones included. `t0_ns` is float32 and exact below 2^24 ns = 16.8 ms; `view` refuses events with a later chunk. All in integers; / rounds down.
+The tick of a stretch's sample k is `t0_ns + k`: whole ns since the event's first step, negative ones included. `t0_ns` is exact below 2^24 ns = 16.8 ms; `view` refuses events with later stretches.
 
-- **Seed.** `noise_seed` = first 8 bytes, little-endian, of the SHA-256 of the text `"{simulator_key} {event} "`, then the labels, then `pe_counts` row by row, both int64 little-endian and without the dark counts and argon-39.
-- **Bits.** Philox4x32-10. Start: (a, b, c, d) = (block mod 2^32, block / 2^32 mod 2^32, `event`, 2^31 + 2 PMT + tail), where tick = 4 block + i with i = 0 .. 3, and (k, l) = (`noise_seed` mod 2^32, `noise_seed` / 2^32). Ten times: with P = 0xD2511F53 a and Q = 0xCD9E8D57 c, (a, b, c, d) becomes (Q / 2^32 xor b xor k, Q mod 2^32, P / 2^32 xor d xor l, P mod 2^32); then k grows by 0x9E3779B9 and l by 0xBB67AE85, mod 2^32. The result's i-th number, for tail = 0, is w.
-- **Probability.** If w >= 2^18: u = w | 1 and o = 0. Else u = v | 1 and o = 14, where v is the i-th number for tail = 1. u / 2^(32 + o) is the probability of a larger |noise|.
-- **Gaussian.** z = number of leading zeros of u in 32 bits; U = u 2^z; (c0, c1, c2, c3) = row 8 (o + z) + U / 2^28 - 8 of the table; s = 2^32 - 1 - (16 U mod 2^32). y = c0 + s (c1 + s (c2 + s c3 / 2^32) / 2^32) / 2^32, each division rounded down. |x| = (y + 16) / 32, and x = -|x| if w is odd: the noise in units of 2^-24 sigma. The table, 368 rows of 4, is `TABLE` in [`csrc/noise.h`](../csrc/noise.h); as uint32 little-endian its SHA-256 is `66f237807c2fb8b8b71d6e3da26215077f124b443f52bf94a9cafac0146b8a27`.
-- **ADC.** n = (`noise_level` x + 2^39) / 2^40, rounded down. n does not depend on the sample. Its variance is 3.7^2 + 1/12. A saturated sample gets noise too, where a real ADC would stay at its limit.
+- **Random number.** (block, i) = divmod(tick + 2^32, 8). Philox4x64-10 with the key words [`event` 2^32 + `simulator_key`, 3], `event` being the event's attribute, and the counter words [block + 1, PMT, 0, 0] gives four numbers of 64 bits; u is the i-th of their eight halves of 32 bits, where the lower half of a number comes first. In numpy these are the raw numbers of `numpy.random.Philox` with the counter [block, PMT, 0, 0], which it raises by one before it draws.
+- **Gaussian.** The noise is the smallest whole k with u < round(2^32 F(k + 1/2)), F being the Gaussian distribution function with the standard deviation `noise_adc`. That is a Gaussian random number rounded to whole ADC; its variance is 3.7^2 + 1/12.
 
-Test vectors, compared by `tests/cuda/test_files.py`: `simulator_key` 1, event 17, labels [3, 8], `pe_counts` [[2, 0, 1], [0, 5, 0]] give noise_seed = 4447685613050720925. With it and level 242483:
+Examples for 3.7 ADC, which `tests/cuda/test_files.py` compares:
 
-| PMT | tick | x | n |
-|---|---|---|---|
-| 0 | 0 | 927026 | 0 |
-| 0 | 1 | -20156122 | -4 |
-| 0 | -1 | 9883621 | 2 |
-| 2 | 1234567 | -16132769 | -4 |
-| 1 | 8492 | 70566288 | 16 |
-| 2 | 16777215 | 3507659 | 1 |
+| simulator_key | event | PMT | tick | noise |
+|---|---|---|---|---|
+| 1 | 17 | 0 | 0 | 4 |
+| 1 | 17 | 0 | 1 | -5 |
+| 1 | 17 | 0 | -1 | -8 |
+| 1 | 17 | 2 | 1234567 | 3 |
+| 3735928559 | 8388606 | 161 | -4321 | 3 |
+| 4294967295 | 4294967295 | 80 | 16777215 | -1 |
+
+## Writing
+
+- **(seed, event number) must be unique over a campaign.** Two events with the same pair and detector have the same dark counts, the same decays of argon-39 and the same noise. Give each input file its own seed, or one seed and a number that counts through the campaign, at most 2^23 - 2.
+- **A file with its final name is complete.** `Writer(path, ...)` fills `path + ".part"`, and `close()` renames it once all of it is on the disk; if an exception ends the `with`, the name stays. A second writer of the same `.part` gets a BlockingIOError.
+- **Threads.** `write` takes about as long as the simulation and releases Python's lock most of the time, so let one thread write while the next event is simulated, as `production/cuda/run.py` does.
 
 ## What rounding twice costs
 
@@ -85,18 +72,22 @@ The simulation rounds each interaction's samples to whole ADC, as GOOP does; the
 |---|---|---|---|
 | mean 60 to 200 ns after the photoelectron, ADC | +0.421 | +0.056 | +0.427 |
 | sum of the first 100 ns, in pulses of one photoelectron | -0.858 | -0.906 | -0.860 |
-| sum of the whole chunk, 10 us | 0.000 | -0.908 | -0.015 |
+| sum of the whole stretch, 10 us | 0.000 | -0.908 | -0.015 |
 
-The summed light of a chunk comes out too large: by 0.9 photoelectrons with one in it, 1.8 with about 100, 2.3 with about 1000.
+The summed light of one label's stretch comes out too large: by 0.9 photoelectrons with one in it, 1.8 with about 100, 2.3 with about 1000. In the sum that `view` gives, this adds up over the labels.
 
 ## Size and time
 
-Medians in ms on 8 CPUs, events of 2 million (wire) and 1.2 million (pixel) photoelectrons with GOOP's optics; the physical mode's take 0.72 MB.
+Per event with GOOP's optics: the mean of six events, which have 52 (pixel) and 55 (wire) million samples on average, read on one core.
 
 | | wire | pixel |
 |---|---|---|
-| MB per event | 2.04 | 1.50 |
-| write | 88 | 63 |
-| read as written | 80 | 58 |
-| whole event summed, with noise | 114 | 87 |
-| one interaction as written; with noise | 7; 18 | 6; 12 |
+| MB | 6.9 | 5.5 |
+| reading all labels with h5py, s | 0.17 | 0.15 |
+| the same from a file that `goop.io` wrote, s | 0.38 | 0.36 |
+| `view(f, i, noise_adc=0)`, s | 0.24 | 0.21 |
+| `view(f, i)`, s | 0.65 | 0.61 |
+| `view(f, i, [5])`, one interaction, s | 0.06 | 0.06 |
+| `view(f, i, window=(0, 20_000))`, s | 0.23 | 0.22 |
+
+`Writer` uses gzip's level 3 and chunks of 2^19 samples. With level 4, as in `goop.io`, the files would be 10% smaller and take twice as long to read; with the small chunks of `goop.io`, level 3 would gain less. In the physical mode an event has about 3 MB.

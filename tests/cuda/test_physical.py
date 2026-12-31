@@ -7,10 +7,12 @@ from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT), str(ROOT / "tests/cuda")]
+import h5py
 import numpy as np
 import torch
 import events
 import test_simulator as T
+from events import holds
 from goop_cuda import files, waveform
 from goop_cuda.simulator import ARGON39, COLUMNS, DARK, Simulator
 from scenes import SCENES
@@ -106,23 +108,16 @@ def edges(readout):
     keep = dict(seed=9, key=sim.key, changes=sim.changes, physical=True, cherenkov=True, argon39=True, dark_rate=RATE)
     with tempfile.TemporaryDirectory() as folder:
         with files.Writer(f"{folder}/x.h5", sim.n_channels, **keep) as f:
-            for i in 3, 4: f.write(i, events[i].labels, *events[i].waveforms)
-            assert T.raises(lambda: f.write(9, out.labels, *out.waveforms))  # no backgrounds in it
-        with files.Reader(f"{folder}/x.h5") as f:
+            for i in 3, 4: f.write(i, events[i].interactions)
+            assert T.raises(lambda: f.write(9, out.interactions))  # no backgrounds in it
+        with h5py.File(f"{folder}/x.h5") as f:
             for place, i in enumerate((3, 4)):
-                e, w = events[i], events[i].waveforms
-                got = f.read(place)
-                assert (got["labels"] == e.labels.numpy()).all() and all(got[k].tobytes() == getattr(w, k).numpy().tobytes() for k in ("adc", "offsets", "t0_ns", "pmt_id", "chunks", "pe_counts"))
-                for l in ARGON39, DARK:
-                    one = f.read(place, l, dark=l == DARK, argon39=l == ARGON39)
-                    assert one["labels"].tolist() == [l] and (one["adc"] == groups(e)[l][0].numpy()).all()
-                assert f.read(place, dark=False, argon39=False)["labels"].tolist() == interactions
-                window = 0, 100_000
-                quiet, noisy = ([f.view(place, window=window, noise=level, **k)["adc"].astype(int) for k in ({}, dict(argon39=False), dict(dark=False))] for level in (0, None))
+                assert holds(f, place, events[i].interactions)
+                quiet, noisy = ([files.view(f, place, labels, noise_adc=level, window=(0, 100_000))["adc"].astype(int) for labels in (None, [*interactions, DARK], [*interactions, ARGON39])] for level in (0, None))
                 free = np.all([(q > 0) & (q < 32767) & (n > 0) & (n < 32767) for q, n in zip(quiet, noisy)], 0)
                 noise = [(n - q)[free] for q, n in zip(quiet, noisy)]
                 assert all((x == noise[0]).all() for x in noise) and noise[0].std() > 1 and not (quiet[0] == quiet[1]).all() and not (quiet[0] == quiet[2]).all()
-                print(f"file, event {i}: {len(got['adc']):,d} samples, labels {got['labels'][-3:].tolist()} at the end, back bit for bit; the noise of {free.sum():,d} samples (rms {noise[0].std():.2f} ADC) the same with and without the backgrounds")
+                print(f"file, event {i}: {len(events[i].waveforms.adc):,d} samples, labels {events[i].labels[-3:].tolist()} at the end, back bit for bit; the noise of {free.sum():,d} samples (rms {noise[0].std():.2f} ADC) the same with and without the backgrounds")
     print("all passed on", torch.cuda.get_device_name(0))
 
 

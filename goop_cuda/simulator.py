@@ -28,6 +28,7 @@ seed have different keys (up to chance, 2^-32).
     delay and charge    Philox, key = 2^63 + event * 2^32 + key, counter = photoelectron
     dark counts         numpy's Philox4x64, key = 2^64 + event * 2^32 + key
     argon-39's decays   numpy's Philox4x64, key = 2^65 + event * 2^32 + key                   (light)
+    electronic noise    numpy's Philox4x64, key = 2^65 + 2^64 + event * 2^32 + key, counter = (2^32 + tick) // 8, PMT  (files)
 In one simulation the keys never coincide: from the third row on they differ in the bits 62 to 65, that of the first two is below 2^32. An event's interactions are
 traced and drawn together, their photons and photoelectrons numbered through, so they share no number either."""
 import functools

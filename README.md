@@ -73,7 +73,7 @@ sw.adc.pow(2).sum().backward()
 
 ## The same light in CUDA: `goop_cuda`
 
-[`goop_cuda/`](goop_cuda/README.md) traces every photon like the `chroma` sampler and makes the same digitized waveforms per interaction, in 0.05 to 0.09 s per event on an A100 instead of 1.1 to 1.2 s. Options: optics by wavelength, Cherenkov light, argon-39, dark counts. It writes compressed files of its own format. No photon library, no gradients. Whole productions: [`production/cuda/README.md`](production/cuda/README.md).
+[`goop_cuda/`](goop_cuda/README.md) traces every photon like the `chroma` sampler and makes the same digitized waveforms per interaction, in 0.05 to 0.09 s per event on an A100 instead of 1.1 to 1.2 s. Options: optics by wavelength, Cherenkov light, argon-39, dark counts. Its files have the layout of `goop.io`. No photon library, no gradients. Whole productions: [`production/cuda/README.md`](production/cuda/README.md).
 
 ## Photon-timing samplers
 

@@ -1,4 +1,4 @@
-"""production/cuda/run.py on made-up input files of dprod's format 3: every sample against the simulator called directly, an event without deposits, a second call."""
+"""production/cuda/run.py on made-up input files of dprod's format 3: every sample against the simulator called directly, an event without deposits, a second call, GOOP's own loader."""
 import pathlib
 import subprocess
 import sys
@@ -8,12 +8,12 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT), str(ROOT / "tests/cuda")]
 import h5py
 import numpy as np
-from events import event
-from goop_cuda.files import Reader
+from events import event, holds
 from goop_cuda.simulator import COLUMNS, Simulator
+from production.load import list_events, load_event
 from scenes import SCENES
 
-IDS = [(0, 0, 0), (0, 1, 1), (0, 2, 2)]  # job_id, job_event, event_id; the last event has no deposits
+IDS = [(3, 0, 0), (3, 1, 1), (3, 2, 2)]  # job_id, job_event, event_id; the last event has no deposits
 STEPS = "de", "dx", "p", "theta", "phi"
 
 
@@ -47,12 +47,13 @@ with tempfile.TemporaryDirectory() as folder:
         assert not any(r.returncode for r in said), said[0].stderr + said[1].stderr
         assert "2 events, 1 skipped" in said[0].stdout and "is there already" in said[1].stdout, said
         sim = None; sim = Simulator(detector, seed=7, dark_rate_hz=2000.0, **mode)
-        with Reader(folder / f"out{len(options)}/optical_wire_j000000-000000.h5") as f:
-            assert len(f) == 2 and [tuple(r) for r in f.file["events"][:]] == IDS[:2] and f.file["skipped"]["event_id"].tolist() == [2]
+        made = folder / f"out{len(options)}/optical_wire_sensor_optical_j000000-000000.h5"
+        assert list_events(made) == ["event_000", "event_001"]
+        with h5py.File(made) as f:
+            assert (f["config"].attrs["n_events"], f["config"].attrs["file_index"]) == (2, 3) and [tuple(r) for r in f["events"][:]] == IDS[:2] and f["skipped"]["event_id"].tolist() == [2]
             for i in range(2):
                 x = event(i); order = np.argsort(x["pos"][:, 0] >= 0, kind="stable")  # the order of the step deposits
                 x = {k: v[order] for k, v in x.items()}
                 out = sim.simulate(x["pos"], x["photons"], x["t"], x["label"], event=2 * i, **{k: x[k] for k in COLUMNS})
-                got = f.read(i)
-                assert (got["labels"] == out.labels.numpy()).all() and all(got[k].tobytes() == getattr(out.waveforms, k).numpy().tobytes() for k in ("adc", "offsets", "t0_ns", "pmt_id", "chunks", "pe_counts"))
-                print(f"run.py {' '.join(options)}, event {i}: {len(got['adc']):,d} samples as from the simulator, labels {got['labels'].tolist()}", flush=True)
+                assert holds(f, i, out.interactions) and [w.attrs["label"] for w in load_event(made, i)] == sorted(out.labels.tolist())
+                print(f"run.py {' '.join(options)}, event {i}: {len(out.waveforms.adc):,d} samples as from the simulator, labels {out.labels.tolist()}", flush=True)

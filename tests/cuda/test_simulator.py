@@ -258,7 +258,7 @@ def edges():
         assert all(s.tracer.defines[c.upper()] == (c in on) for c in transport.CHANGES)
         out = s.simulate(*x, event=3)
         with tempfile.TemporaryDirectory() as folder:
-            with files.Writer(f"{folder}/x.h5", s.n_channels, seed=9, key=s.key, changes=s.changes) as f: f.write(3, out.labels, *out.waveforms)
+            with files.Writer(f"{folder}/x.h5", s.n_channels, seed=9, key=s.key, changes=s.changes) as f: f.write(3, out.interactions)
             with h5py.File(f"{folder}/x.h5") as f: assert json.loads(f["config"].attrs["changes"]) == sorted(s.changes)
     assert raises(lambda: Simulator(scene["pixel"].detector, changes=("known_medium",), tracer=s.tracer), "a given tracer has its own")
     print("switches reach the transport and the waveforms, and their names the file, also those of a tracer that is given: all by default, none with ()")
